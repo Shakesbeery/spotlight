@@ -107,7 +107,7 @@ def handle_version(args):
 
 
 def handle_mdr(args):
-    from spotlight.mdr_database import MDRDatabase, MDRCatalog
+    from spotlight.mdr_database import MDRDatabase, MDRDownloader
     db = MDRDatabase(db_path=args.db)
 
     try:
@@ -119,10 +119,50 @@ def handle_mdr(args):
                 except ValueError:
                     pass
             force = getattr(args, "force", False)
-            print(f"Syncing MDR flat files into {args.db} (years={years}, force={force})...")
-            stats = db.sync(years=years, download_dir=args.download_dir, force=force, verbose=True)
+            include_updates = not getattr(args, "no_updates", False)
+            preserve_editions = not getattr(args, "no_preserve_editions", False)
+            print(
+                f"Syncing MDR flat files into {args.db} "
+                f"(years={years}, include_updates={include_updates}, "
+                f"preserve_editions={preserve_editions}, force={force})..."
+            )
+            stats = db.sync(
+                years=years,
+                download_dir=args.download_dir,
+                force=force,
+                verbose=True,
+                include_updates=include_updates,
+                preserve_editions=preserve_editions,
+            )
             print("\nSync completed successfully! Current database stats:")
             print(json.dumps(stats, indent=2))
+
+        elif args.mdr_action == "editions":
+            downloader = MDRDownloader(download_dir=args.download_dir)
+            archived = downloader.list_editions(filename=getattr(args, "filename", None))
+            ingested = db.get_sync_history(filename=getattr(args, "filename", None))
+            if getattr(args, "json", False):
+                print(json.dumps({"archived_editions": archived, "ingested_history": ingested}, indent=2))
+            else:
+                print(f"Archived FDA ZIP Editions in '{args.download_dir}' ({len(archived)}):")
+                if not archived:
+                    print("  (none)")
+                for ed in archived:
+                    sha_short = (ed.get("sha256") or "")[:12]
+                    print(
+                        f"  - {ed.get('filename')} | downloaded={ed.get('downloaded_at')} "
+                        f"| remote_modified={ed.get('remote_last_modified') or 'N/A'} "
+                        f"| sha256={sha_short} | path={ed.get('archive_path')}"
+                    )
+                print(f"\nIngested Edition History in '{args.db}' ({len(ingested)}):")
+                if not ingested:
+                    print("  (none)")
+                for rec in ingested:
+                    sha_short = (rec.get("file_sha256") or "")[:12]
+                    print(
+                        f"  - {rec.get('filename')} | edition={rec.get('edition_date')} "
+                        f"| rows={rec.get('row_count', 0):,} | sha256={sha_short}"
+                    )
 
         elif args.mdr_action == "stats":
             stats = db.stats()
@@ -381,8 +421,17 @@ def main():
     p_sync = mdr_sub.add_parser("sync", help="Download and ingest FDA MDR flat files into SQLite")
     p_sync.add_argument("--years", default="recent", help="Years to sync: 'recent', 'all', or comma-separated e.g. '2023,2024,2025'")
     p_sync.add_argument("--db", default="data/mdr.db", help="Path to SQLite database file")
-    p_sync.add_argument("--download-dir", default="data/mdr_downloads", help="Directory for temporary archive downloads")
+    p_sync.add_argument("--download-dir", default="data/mdr_downloads", help="Directory for archive downloads and preserved editions")
     p_sync.add_argument("--force", action="store_true", help="Force re-download and re-ingest archives even if already cached")
+    p_sync.add_argument("--no-updates", action="store_true", help="Skip FDA incremental Add/Change delta archives (e.g. foitextAdd/foitextChange)")
+    p_sync.add_argument("--no-preserve-editions", action="store_true", help="Do not save timestamped ZIP snapshots in editions/")
+
+    # mdr editions
+    p_editions = mdr_sub.add_parser("editions", help="List archived FDA ZIP editions on disk and ingested DB edition history")
+    p_editions.add_argument("--db", default="data/mdr.db", help="Path to SQLite database file")
+    p_editions.add_argument("--download-dir", default="data/mdr_downloads", help="Directory containing archived FDA editions")
+    p_editions.add_argument("--filename", default=None, help="Optional filename filter (e.g. foitextChange.zip or foitextChange.txt)")
+    p_editions.add_argument("--json", action="store_true", help="Output edition inventory in JSON format")
 
     # mdr stats
     p_stats = mdr_sub.add_parser("stats", help="Display record counts and device statistics from database")

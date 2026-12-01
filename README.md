@@ -6,7 +6,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-106%20passed-brightgreen.svg)]()
 [![Throughput](https://img.shields.io/badge/throughput-%7E150%20rec%2Fsec%2Fcore-orange.svg)]()
 [![IMDRF Release](https://img.shields.io/badge/IMDRF-2026%20Harmonized-purple.svg)](https://www.imdrf.org/)
 
@@ -43,7 +43,7 @@ The United States FDA **MAUDE** (Manufacturer and User Facility Device Experienc
 - **Entity Resolution & Deduplication**:
   - Resolves acronym coreferences (e.g., `coronary artery bypass graft` vs. `CABG`) while preserving multi-aspect physical manifestations that share parent ontology branches.
 - **Direct openFDA & Offline MDR Database**:
-  - Out-of-the-box support for querying the official openFDA API and syncing historical FDA MDR flat files with automatic download caching and delta checks.
+  - Out-of-the-box support for querying the official openFDA API and syncing historical FDA MDR flat files—including monthly `*Add.zip` and `*Change.zip` follow-up archives—with lossless timestamped edition preservation (`editions/` + `editions_manifest.json`), `D -> E -> N` follow-up narrative ordering, content-hash deduplication, and automatic delta re-extraction when new follow-up narratives arrive.
 - **Native Vigipy Integration**:
   - Disproportionality surveillance bridge compiling extractions directly into `vigipy.DataContainer` objects for PRR, ROR, GPS, BCPNN, and multivariable LASSO regressions.
 - **Zero Heavyweight Core Dependencies**:
@@ -173,40 +173,54 @@ print(f"Successfully processed {len(outputs)} real FDA records.")
 ```
 
 ### 5. Managing Direct FDA MAUDE Flat Files Database (`mdr_database`)
-If you require the entire historical MDR dataset or large multi-year cohorts beyond the 25k openFDA API ceiling:
+If you require the entire historical MDR dataset, follow-up narratives, or large multi-year cohorts beyond the 25k openFDA API ceiling:
 
 ```python
 import spotlight
-from spotlight import MDRDatabase, init_mdr_database
+from spotlight import MDRDatabase, MDRDownloader, init_mdr_database
 
 # 1. Initialize or sync local database directly from FDA ftparea
+# Automatically resolves historical/annual archives PLUS monthly *Add.zip and *Change.zip
+# follow-up deltas in chronological order (base -> Add -> Change), and archives every
+# downloaded ZIP edition under <download_dir>/editions/<timestamp>/ with editions_manifest.json
+# so older FDA editions are never lost when FDA overwrites live files.
 db = init_mdr_database(
     db_path="data/maude.db",
-    years=[2024, 2025],  # or "recent", or "all"
-    sync=True,           # Downloads, extracts ZIPs, and ingests pipe-delimited files
+    years=[2024, 2025],      # or "recent", or "all"
+    sync=True,               # Downloads, archives editions, extracts ZIPs, and ingests
+    include_updates=True,    # Includes mdrfoiAdd/Change, deviceAdd/Change, foitextAdd/Change
+    preserve_editions=True,  # Saves timestamped ZIP snapshots + SHA-256 manifest
 )
 
-# 2. Check database statistics (master reports, devices, and durable extraction store)
+# 2. Check database statistics and ingested edition history
 stats = db.stats()
 print(f"Total Master Reports: {stats['master_reports']:,}")
 print(f"Total Device Records: {stats['device_records']:,}")
+print(f"Synced Editions:      {len(db.get_sync_history()):,}")
 
-# 3. Stream millions of joined records in constant memory (<100MB RAM)
+# 3. Inspect individual follow-up narratives & historical revisions for a report
+# Ordered chronologically: Description (D) -> Manufacturer Evaluation (E) -> Additional Narrative (N)
+narratives = db.get_narratives("12345678", latest_edition_only=False)
+for n in narratives:
+    print(f"[{n['text_type_code']}] key={n['mdr_text_key']} followup={n['is_followup']} src={n['source_file']} edition={n['edition_date']}")
+
+# 4. Stream millions of joined records in constant memory (<100MB RAM)
 # Tip: event_type=None (or "all") returns all event types (Malfunctions, Injuries, Deaths)
 for record in db.stream_records(product_code="GAG", event_type=None, limit=1000):
     output = spotlight.extract(record)
 
-# 4. Orchestrate an automated Query -> Extract -> Save delta pipeline
-# Automatically anti-joins against previously saved extractions so only unextracted delta records are processed!
+# 5. Orchestrate an automated Query -> Extract -> Save delta pipeline
+# Automatically anti-joins against previously saved extractions AND detects when a
+# previously extracted report receives new follow-up narratives from foitextAdd/foitextChange!
 run_stats = db.orchestrate_pipeline(
     product_code="GAG",
-    event_type=None,         # Processes all event types
-    chunk_size=500,          # Streams & commits in memory-constant 500-record batches
-    skip_already_extracted=True,  # Zero redundant compute on re-runs!
+    event_type=None,              # Processes all event types
+    chunk_size=500,               # Streams & commits in memory-constant 500-record batches
+    skip_already_extracted=True,  # Re-extracts only new reports or reports with new follow-ups
 )
 print(f"Newly Extracted: {run_stats.newly_extracted:,} | Saved: {run_stats.total_findings_saved:,}")
 
-# 5. Compile stored results directly into Vigipy for disproportionality scanning
+# 6. Compile stored results directly into Vigipy for disproportionality scanning
 vdf = db.to_vigipy_df(product_code="GAG", target_level="code_term")
 container = db.to_vigipy_container(product_code="GAG", binary=True)
 ```
@@ -398,17 +412,21 @@ spotlight fetch --limit 20 --event-type Malfunction -o live_malfunctions.json
 
 ### Manage Offline FDA MDR Flat Files Database & Durable Pipeline
 ```bash
-# Download and ingest recent years into local SQLite database
+# Download and ingest recent years + monthly Add/Change follow-up deltas into SQLite
+# (Automatically preserves timestamped ZIP editions under data/mdr_downloads/editions/)
 spotlight mdr sync --years 2024,2025 --db data/maude.db
+
+# List all archived FDA ZIP editions on disk and ingested edition history with SHA-256 hashes
+spotlight mdr editions --db data/maude.db --download-dir data/mdr_downloads
 
 # Inspect database contents and durable extraction store statistics
 spotlight mdr stats --db data/maude.db
 
-# Query records directly (with optional delta filter)
+# Query records directly (with optional delta filter; includes reports with new follow-ups)
 spotlight mdr query --product-code GAG --limit 10 --db data/maude.db
 spotlight mdr query --product-code GAG --unextracted-only --db data/maude.db
 
-# Orchestrate streaming extraction & save to durable store (skipping previously processed)
+# Orchestrate streaming extraction & save to durable store (automatically re-extracts new follow-ups)
 spotlight mdr extract --product-code GAG --event-type all --db data/maude.db
 ```
 

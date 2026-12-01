@@ -16,9 +16,12 @@ Supports:
 """
 
 import os
+import re
 import sys
 import csv
 import json
+import hashlib
+import shutil
 import zipfile
 import sqlite3
 import urllib.request
@@ -51,14 +54,57 @@ from spotlight.schemas import (
 # Base URL for FDA MAUDE downloadable flat files
 FDA_MAUDE_FTP_BASE = "https://www.accessdata.fda.gov/MAUDE/ftparea"
 
+# Standard FDA MAUDE TEXT_TYPE_CODE labels and clinical sort priority
+TEXT_TYPE_LABELS = {
+    "D": "Description of Event or Problem",
+    "E": "Manufacturer Evaluation",
+    "N": "Additional Manufacturer Narrative",
+}
+
+_TEXT_ORDER_SQL = (
+    "CASE UPPER(COALESCE(text_type_code, '')) "
+    "WHEN 'D' THEN 1 WHEN 'E' THEN 2 WHEN 'N' THEN 3 ELSE 4 END, "
+    "CASE "
+    "WHEN LENGTH(COALESCE(date_report, '')) = 10 AND SUBSTR(date_report, 3, 1) = '/' AND SUBSTR(date_report, 6, 1) = '/' "
+    "THEN SUBSTR(date_report, 7, 4) || '-' || SUBSTR(date_report, 1, 2) || '-' || SUBSTR(date_report, 4, 2) "
+    "ELSE COALESCE(date_report, '') "
+    "END, "
+    "CAST(NULLIF(mdr_text_key, '') AS INTEGER), "
+    "COALESCE(edition_date, ''), "
+    "id"
+)
+
+
+def _is_followup_narrative(text_type_code: Optional[str], source_file: Optional[str]) -> bool:
+    """Returns True if a narrative row represents a follow-up / supplemental evaluation or change update."""
+    code = (text_type_code or "").upper().strip()
+    src = (source_file or "").lower()
+    return code in ("E", "N") or "change" in src
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8", errors="replace")).hexdigest()
+
+
+def _sha256_file(filepath: str) -> str:
+    h = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
 
 @dataclass(frozen=True)
 class MDRFileInfo:
     """Metadata for an FDA MAUDE downloadable zip archive."""
     file_type: str       # 'mdrfoi', 'device', 'foitext', 'patient', 'problem'
-    year: Optional[int]  # Specific year (e.g., 2024) or None for cumulative/current
-    filename: str        # e.g., 'device2024.zip', 'foitext2024.zip'
+    year: Optional[int]  # Specific year (e.g., 2024) or None for cumulative/update files
+    filename: str        # e.g., 'device2024.zip', 'foitextChange.zip'
     url: str             # Full HTTP download URL
+    role: str = "base"   # 'base', 'add', or 'change'
 
 
 @dataclass
@@ -85,11 +131,12 @@ class PipelineRunStats:
 class MDRCatalog:
     """
     Catalog of all official FDA MAUDE flat file download archives.
-    Knows URL patterns and available years from 1996 to present.
+    Covers historical annual/cumulative files, current-year base files,
+    and monthly incremental Add/Change delta archives (including follow-up narratives).
     """
 
     EARLIEST_YEAR = 1996
-    CURRENT_YEAR = 2026
+    CURRENT_YEAR = datetime.now(timezone.utc).year
 
     @classmethod
     def get_canonical_url(cls, filename: str) -> str:
@@ -101,9 +148,11 @@ class MDRCatalog:
         cls,
         years: Optional[Union[int, Sequence[int], str]] = None,
         file_types: Optional[Sequence[str]] = None,
+        include_updates: bool = True,
     ) -> List[MDRFileInfo]:
         """
-        Resolves archive list for requested years and file types.
+        Resolves archive list for requested years and file types in chronological
+        ingestion order (historical/cumulative -> current year -> Add -> Change).
 
         Args:
             years: Specific year (e.g. 2024), list of years [2023, 2024, 2025],
@@ -113,9 +162,13 @@ class MDRCatalog:
                         'mdrfoi' (master events), 'device' (device metadata),
                         'foitext' (narrative text), 'patient', 'problem'.
                         Defaults to ['mdrfoi', 'device', 'foitext'].
+            include_updates: If True (default), includes FDA monthly incremental
+                             Add and Change archives (e.g. foitextAdd.zip,
+                             foitextChange.zip, mdrfoiChange.zip, deviceChange.zip)
+                             which carry new and revised follow-up narratives.
 
         Returns:
-            List of MDRFileInfo descriptors ready for downloading.
+            List of MDRFileInfo descriptors ordered for sequential ingestion.
         """
         if file_types is None:
             file_types = ["mdrfoi", "device", "foitext"]
@@ -128,7 +181,7 @@ class MDRCatalog:
             target_years = list(range(cls.CURRENT_YEAR - 2, cls.CURRENT_YEAR + 1))
         elif years == "all":
             include_cumulative = True
-            target_years = list(range(2000, cls.CURRENT_YEAR + 1))
+            target_years = list(range(cls.EARLIEST_YEAR, cls.CURRENT_YEAR + 1))
         elif isinstance(years, int):
             target_years = [years]
         elif isinstance(years, (list, tuple, set)):
@@ -136,39 +189,81 @@ class MDRCatalog:
         elif isinstance(years, str):
             target_years = [int(y.strip()) for y in years.split(",") if y.strip().isdigit()]
 
-        archives: List[MDRFileInfo] = []
+        needs_historical_thru = include_cumulative or any(y < cls.CURRENT_YEAR for y in target_years)
+        needs_current_year = include_cumulative or cls.CURRENT_YEAR in target_years or not target_years
+
+        base_archives: List[MDRFileInfo] = []
+        add_archives: List[MDRFileInfo] = []
+        change_archives: List[MDRFileInfo] = []
 
         # 1. Master Event Files (mdrfoi)
         if "mdrfoi" in selected_types or "master" in selected_types:
-            if include_cumulative:
-                archives.append(MDRFileInfo(
+            if needs_historical_thru:
+                thru_fn = f"mdrfoithru{cls.CURRENT_YEAR - 1}.zip"
+                base_archives.append(MDRFileInfo(
                     file_type="mdrfoi",
                     year=None,
-                    filename=f"mdrfoithru{cls.CURRENT_YEAR - 1}.zip",
-                    url=cls.get_canonical_url(f"mdrfoithru{cls.CURRENT_YEAR - 1}.zip"),
+                    filename=thru_fn,
+                    url=cls.get_canonical_url(thru_fn),
+                    role="base",
                 ))
-            archives.append(MDRFileInfo(
-                file_type="mdrfoi",
-                year=cls.CURRENT_YEAR,
-                filename="mdrfoi.zip",
-                url=cls.get_canonical_url("mdrfoi.zip"),
-            ))
+            if needs_current_year:
+                base_archives.append(MDRFileInfo(
+                    file_type="mdrfoi",
+                    year=cls.CURRENT_YEAR,
+                    filename="mdrfoi.zip",
+                    url=cls.get_canonical_url("mdrfoi.zip"),
+                    role="base",
+                ))
+            if include_updates:
+                add_archives.append(MDRFileInfo(
+                    file_type="mdrfoi",
+                    year=None,
+                    filename="mdrfoiAdd.zip",
+                    url=cls.get_canonical_url("mdrfoiAdd.zip"),
+                    role="add",
+                ))
+                change_archives.append(MDRFileInfo(
+                    file_type="mdrfoi",
+                    year=None,
+                    filename="mdrfoiChange.zip",
+                    url=cls.get_canonical_url("mdrfoiChange.zip"),
+                    role="change",
+                ))
 
         # 2. Device Files
         if "device" in selected_types:
             for y in target_years:
-                if y < 2000:
-                    fn = f"foidev{y}.zip" if y >= 1998 else "foidevthru1997.zip"
+                if y < 1998:
+                    fn = "foidevthru1997.zip"
+                elif y < 2000:
+                    fn = f"foidev{y}.zip"
                 elif y == cls.CURRENT_YEAR:
                     fn = "device.zip"
                 else:
                     fn = f"device{y}.zip"
 
-                archives.append(MDRFileInfo(
+                base_archives.append(MDRFileInfo(
                     file_type="device",
                     year=y,
                     filename=fn,
                     url=cls.get_canonical_url(fn),
+                    role="base",
+                ))
+            if include_updates:
+                add_archives.append(MDRFileInfo(
+                    file_type="device",
+                    year=None,
+                    filename="deviceAdd.zip",
+                    url=cls.get_canonical_url("deviceAdd.zip"),
+                    role="add",
+                ))
+                change_archives.append(MDRFileInfo(
+                    file_type="device",
+                    year=None,
+                    filename="deviceChange.zip",
+                    url=cls.get_canonical_url("deviceChange.zip"),
+                    role="change",
                 ))
 
         # 3. Narrative Text Files (foitext)
@@ -181,41 +276,77 @@ class MDRCatalog:
                 else:
                     fn = f"foitext{y}.zip"
 
-                archives.append(MDRFileInfo(
+                base_archives.append(MDRFileInfo(
                     file_type="foitext",
                     year=y,
                     filename=fn,
                     url=cls.get_canonical_url(fn),
+                    role="base",
+                ))
+            if include_updates:
+                add_archives.append(MDRFileInfo(
+                    file_type="foitext",
+                    year=None,
+                    filename="foitextAdd.zip",
+                    url=cls.get_canonical_url("foitextAdd.zip"),
+                    role="add",
+                ))
+                change_archives.append(MDRFileInfo(
+                    file_type="foitext",
+                    year=None,
+                    filename="foitextChange.zip",
+                    url=cls.get_canonical_url("foitextChange.zip"),
+                    role="change",
                 ))
 
         # 4. Patient Files
         if "patient" in selected_types:
-            if include_cumulative:
-                archives.append(MDRFileInfo(
+            if needs_historical_thru:
+                p_thru = f"patientthru{cls.CURRENT_YEAR - 1}.zip"
+                base_archives.append(MDRFileInfo(
                     file_type="patient",
                     year=None,
-                    filename=f"patientthru{cls.CURRENT_YEAR - 1}.zip",
-                    url=cls.get_canonical_url(f"patientthru{cls.CURRENT_YEAR - 1}.zip"),
+                    filename=p_thru,
+                    url=cls.get_canonical_url(p_thru),
+                    role="base",
                 ))
-            archives.append(MDRFileInfo(
-                file_type="patient",
-                year=cls.CURRENT_YEAR,
-                filename="patient.zip",
-                url=cls.get_canonical_url("patient.zip"),
-            ))
+            if needs_current_year:
+                base_archives.append(MDRFileInfo(
+                    file_type="patient",
+                    year=cls.CURRENT_YEAR,
+                    filename="patient.zip",
+                    url=cls.get_canonical_url("patient.zip"),
+                    role="base",
+                ))
+            if include_updates:
+                add_archives.append(MDRFileInfo(
+                    file_type="patient",
+                    year=None,
+                    filename="patientAdd.zip",
+                    url=cls.get_canonical_url("patientAdd.zip"),
+                    role="add",
+                ))
+                change_archives.append(MDRFileInfo(
+                    file_type="patient",
+                    year=None,
+                    filename="patientChange.zip",
+                    url=cls.get_canonical_url("patientChange.zip"),
+                    role="change",
+                ))
 
         # 5. Device Problem Codes
         if "problem" in selected_types:
-            archives.append(MDRFileInfo(
+            base_archives.append(MDRFileInfo(
                 file_type="problem",
                 year=None,
                 filename="foidevproblem.zip",
                 url=cls.get_canonical_url("foidevproblem.zip"),
+                role="base",
             ))
 
         seen = set()
         deduped = []
-        for a in archives:
+        for a in base_archives + add_archives + change_archives:
             if a.filename not in seen:
                 seen.add(a.filename)
                 deduped.append(a)
@@ -224,39 +355,139 @@ class MDRCatalog:
 
 
 class MDRDownloader:
-    """Manages downloading and extracting FDA MAUDE ZIP archives."""
+    """
+    Manages downloading, edition archiving, and extracting FDA MAUDE ZIP archives.
+    Preserves timestamped snapshots of updated FDA files (e.g. foitextChange.zip,
+    foitext.zip) so historical editions and follow-up narratives are never lost
+    when FDA replaces files on its server.
+    """
 
-    def __init__(self, download_dir: str = "data/mdr_downloads"):
+    def __init__(
+        self,
+        download_dir: str = "data/mdr_downloads",
+        preserve_editions: bool = True,
+    ):
         self.download_dir = download_dir
+        self.preserve_editions = preserve_editions
         self.zips_dir = os.path.join(self.download_dir, "zips")
         self.extracted_dir = os.path.join(self.download_dir, "extracted")
+        self.editions_dir = os.path.join(self.download_dir, "editions")
+        self.manifest_path = os.path.join(self.download_dir, "editions_manifest.json")
         os.makedirs(self.zips_dir, exist_ok=True)
         os.makedirs(self.extracted_dir, exist_ok=True)
+        if self.preserve_editions:
+            os.makedirs(self.editions_dir, exist_ok=True)
 
-    def download_file(
+    def _load_manifest(self) -> List[Dict[str, Any]]:
+        if not os.path.exists(self.manifest_path):
+            return []
+        try:
+            with open(self.manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_manifest(self, entries: List[Dict[str, Any]]) -> None:
+        with open(self.manifest_path, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=2)
+
+    def _latest_manifest_entry(self, filename: str) -> Optional[Dict[str, Any]]:
+        entries = self._load_manifest()
+        for entry in reversed(entries):
+            if entry.get("filename") == filename:
+                return entry
+        return None
+
+    def list_editions(self, filename: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Lists all archived FDA file editions recorded in editions_manifest.json."""
+        entries = self._load_manifest()
+        if filename:
+            return [e for e in entries if e.get("filename") == filename]
+        return entries
+
+    @staticmethod
+    def _needs_remote_recheck(dest_filename: str) -> bool:
+        """
+        Determines whether a cached archive should be checked via HTTP HEAD for updates.
+        FDA updates current-year files (no 4-digit year), Add/Change deltas, and
+        prior-year annual/cumulative files (within the last 2 years).
+        """
+        m = re.search(r"(\d{4})", dest_filename)
+        if m is None:
+            return True
+        year = int(m.group(1))
+        return year >= (MDRCatalog.CURRENT_YEAR - 2)
+
+    def _archive_edition(
+        self,
+        zip_path: str,
+        dest_filename: str,
+        url: str,
+        downloaded_at: str,
+        remote_last_modified: Optional[str],
+        file_sha256: str,
+    ) -> Optional[str]:
+        """Stores an immutable timestamped snapshot of a downloaded ZIP edition."""
+        if not self.preserve_editions:
+            return None
+
+        entries = self._load_manifest()
+        for existing in entries:
+            if (
+                existing.get("filename") == dest_filename
+                and existing.get("sha256") == file_sha256
+                and existing.get("archive_path")
+                and os.path.exists(existing["archive_path"])
+            ):
+                return existing["archive_path"]
+
+        stamp = downloaded_at.replace("-", "").replace(":", "").split(".")[0]
+        if not stamp.endswith("Z"):
+            stamp += "Z"
+        edition_subdir = os.path.join(self.editions_dir, stamp)
+        os.makedirs(edition_subdir, exist_ok=True)
+        edition_path = os.path.join(edition_subdir, dest_filename)
+        shutil.copy2(zip_path, edition_path)
+
+        entries.append({
+            "filename": dest_filename,
+            "url": url,
+            "downloaded_at": downloaded_at,
+            "remote_last_modified": remote_last_modified,
+            "content_length": os.path.getsize(zip_path),
+            "sha256": file_sha256,
+            "archive_path": edition_path,
+        })
+        self._save_manifest(entries)
+        return edition_path
+
+    def download_file_with_metadata(
         self,
         url: str,
         dest_filename: str,
         force: bool = False,
         progress_callback: Optional[Callable[[int, int], None]] = None,
-    ) -> str:
+    ) -> Dict[str, Any]:
         """
-        Downloads a single file with delta checks:
-        - If file already exists locally and force=False:
-          * Historical annual files (e.g. device2023.zip) are immutable and skipped immediately.
-          * Current-year dynamic files (e.g. device.zip) check remote Content-Length via HTTP HEAD.
-            If identical, download is skipped.
+        Downloads a single archive with delta checks against Content-Length and Last-Modified.
+        Preserves a timestamped copy in editions/ whenever a new edition is fetched.
+        Returns metadata including zip_path, was_updated, edition_date, and archive_path.
         """
         dest_path = os.path.join(self.zips_dir, dest_filename)
+        prior_entry = self._latest_manifest_entry(dest_filename)
+        remote_last_modified: Optional[str] = None
 
         if not force and os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
-            # Check if this is a dynamic current-year file that could be updated by FDA
-            # Historical archives with 4-digit years (e.g. device2023.zip) never change once published.
-            is_dynamic = re.search(r"\d{4}", dest_filename) is None
-            if not is_dynamic:
-                return dest_path
+            if not self._needs_remote_recheck(dest_filename):
+                return {
+                    "zip_path": dest_path,
+                    "was_updated": False,
+                    "edition_date": (prior_entry or {}).get("downloaded_at", ""),
+                    "remote_last_modified": (prior_entry or {}).get("remote_last_modified"),
+                    "archive_path": (prior_entry or {}).get("archive_path"),
+                }
 
-            # For dynamic files, perform a fast HEAD check to see if remote size changed
             try:
                 head_req = urllib.request.Request(
                     url,
@@ -265,20 +496,51 @@ class MDRDownloader:
                 )
                 with urllib.request.urlopen(head_req, timeout=10) as head_resp:
                     remote_len = int(head_resp.headers.get("Content-Length", 0))
+                    remote_last_modified = head_resp.headers.get("Last-Modified")
                     local_len = os.path.getsize(dest_path)
-                    if remote_len > 0 and remote_len == local_len:
-                        return dest_path
+                    prior_lm = (prior_entry or {}).get("remote_last_modified")
+
+                    same_size = remote_len > 0 and remote_len == local_len
+                    same_lm = (not remote_last_modified) or (not prior_lm) or (remote_last_modified == prior_lm)
+                    if same_size and same_lm:
+                        return {
+                            "zip_path": dest_path,
+                            "was_updated": False,
+                            "edition_date": (prior_entry or {}).get("downloaded_at", ""),
+                            "remote_last_modified": remote_last_modified or prior_lm,
+                            "archive_path": (prior_entry or {}).get("archive_path"),
+                        }
             except Exception:
-                # If network check fails or server doesn't support HEAD, retain local file
-                return dest_path
+                return {
+                    "zip_path": dest_path,
+                    "was_updated": False,
+                    "edition_date": (prior_entry or {}).get("downloaded_at", ""),
+                    "remote_last_modified": (prior_entry or {}).get("remote_last_modified"),
+                    "archive_path": (prior_entry or {}).get("archive_path"),
+                }
+
+        # Preserve prior cached ZIP before overwriting if it was never archived yet
+        if self.preserve_editions and os.path.exists(dest_path) and os.path.getsize(dest_path) > 0 and prior_entry is None:
+            prior_mtime = datetime.fromtimestamp(os.path.getmtime(dest_path), tz=timezone.utc).isoformat()
+            self._archive_edition(
+                zip_path=dest_path,
+                dest_filename=dest_filename,
+                url=url,
+                downloaded_at=prior_mtime,
+                remote_last_modified=None,
+                file_sha256=_sha256_file(dest_path),
+            )
 
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Spotlight-MDR-Downloader/1.0"}
+            headers={"User-Agent": "Spotlight-MDR-Downloader/1.0"},
         )
+        tmp_path = dest_path + ".part"
+        hasher = hashlib.sha256()
 
-        with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out_f:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
             total_size = int(resp.headers.get("Content-Length", 0))
+            remote_last_modified = resp.headers.get("Last-Modified") or remote_last_modified
             downloaded = 0
             chunk_size = 1024 * 1024  # 1 MB
 
@@ -287,38 +549,85 @@ class MDRDownloader:
                 if not chunk:
                     break
                 out_f.write(chunk)
+                hasher.update(chunk)
                 downloaded += len(chunk)
                 if progress_callback:
                     progress_callback(downloaded, total_size)
 
-        return dest_path
+        os.replace(tmp_path, dest_path)
+        downloaded_at = datetime.now(timezone.utc).isoformat()
+        file_sha256 = hasher.hexdigest()
+
+        archive_path = self._archive_edition(
+            zip_path=dest_path,
+            dest_filename=dest_filename,
+            url=url,
+            downloaded_at=downloaded_at,
+            remote_last_modified=remote_last_modified,
+            file_sha256=file_sha256,
+        )
+
+        return {
+            "zip_path": dest_path,
+            "was_updated": True,
+            "edition_date": downloaded_at,
+            "remote_last_modified": remote_last_modified,
+            "sha256": file_sha256,
+            "archive_path": archive_path,
+        }
+
+    def download_file(
+        self,
+        url: str,
+        dest_filename: str,
+        force: bool = False,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ) -> str:
+        """Downloads a single file with delta checks and edition archiving. Returns local ZIP path."""
+        meta = self.download_file_with_metadata(
+            url=url,
+            dest_filename=dest_filename,
+            force=force,
+            progress_callback=progress_callback,
+        )
+        return meta["zip_path"]
 
     def extract_zip(self, zip_path: str, force: bool = False) -> List[str]:
         """
         Extracts a ZIP archive into the extracted directory.
-        Skips re-extracting if target .txt already exists and force=False.
+        Re-extracts automatically when force=True or when the ZIP is newer than the cached .txt.
         """
         extracted_files: List[str] = []
+        zip_mtime = os.path.getmtime(zip_path) if os.path.exists(zip_path) else 0.0
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.namelist():
                 if member.lower().endswith(".txt"):
                     target = os.path.join(self.extracted_dir, os.path.basename(member))
-                    if not force and os.path.exists(target) and os.path.getsize(target) > 0:
+                    is_fresh = (
+                        os.path.exists(target)
+                        and os.path.getsize(target) > 0
+                        and os.path.getmtime(target) >= zip_mtime
+                    )
+                    if not force and is_fresh:
                         extracted_files.append(target)
                         continue
                     with zf.open(member) as src, open(target, "wb") as dst:
-                        dst.write(src.read())
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
                     extracted_files.append(target)
         return extracted_files
 
-    def fetch_archives(
+    def fetch_archives_with_metadata(
         self,
         archives: List[MDRFileInfo],
         force: bool = False,
         verbose: bool = True,
-    ) -> List[str]:
-        """Downloads and unzips a list of archives. Returns all extracted .txt file paths."""
-        all_extracted: List[str] = []
+    ) -> List[Dict[str, Any]]:
+        """
+        Downloads and unzips archives in chronological order, returning ordered metadata
+        entries for every extracted .txt file (preserving base -> add -> change order).
+        """
+        results: List[Dict[str, Any]] = []
+        seen_txts: Set[str] = set()
 
         for idx, archive in enumerate(archives, 1):
             dest_path = os.path.join(self.zips_dir, archive.filename)
@@ -336,46 +645,69 @@ class MDRDownloader:
                     print(f"\r   -> Downloading: {pct:.1f}% ({mb_down:.1f}/{mb_tot:.1f} MB)", end="", flush=True)
 
             try:
-                zip_path = self.download_file(
+                meta = self.download_file_with_metadata(
                     archive.url,
                     archive.filename,
                     force=force,
                     progress_callback=progress if verbose else None,
                 )
-                if verbose and not already_downloaded:
+                if verbose and meta["was_updated"]:
                     print()
-                txts = self.extract_zip(zip_path, force=force)
-                all_extracted.extend(txts)
+                txts = self.extract_zip(meta["zip_path"], force=force or meta["was_updated"])
+                for txt_path in txts:
+                    if txt_path not in seen_txts:
+                        seen_txts.add(txt_path)
+                        results.append({
+                            "txt_path": txt_path,
+                            "zip_path": meta["zip_path"],
+                            "edition_date": meta.get("edition_date") or datetime.now(timezone.utc).isoformat(),
+                            "remote_last_modified": meta.get("remote_last_modified"),
+                            "archive_path": meta.get("archive_path"),
+                            "was_updated": meta["was_updated"],
+                            "archive": archive,
+                        })
             except Exception as e:
                 if verbose:
                     print(f"\n   -> Warning: Failed to download {archive.filename}: {e}")
 
-        return list(set(all_extracted))
+        return results
+
+    def fetch_archives(
+        self,
+        archives: List[MDRFileInfo],
+        force: bool = False,
+        verbose: bool = True,
+    ) -> List[str]:
+        """Downloads and unzips a list of archives in order. Returns extracted .txt file paths."""
+        items = self.fetch_archives_with_metadata(archives, force=force, verbose=verbose)
+        return [item["txt_path"] for item in items]
 
 
 class MDRParser:
     """Robust streaming reader for FDA pipe-delimited text files."""
 
     @staticmethod
-    def identify_file_type(filepath: str, header_line: str) -> str:
+    def identify_file_type(filepath: str, header_line: str = "") -> str:
         """Determines the table type from filename or header line."""
         base = os.path.basename(filepath).lower()
-        if "device" in base or "dev" in base:
-            return "device"
+        if "problem" in base:
+            return "problem"
         if "text" in base:
             return "foitext"
         if "mdrfoi" in base:
             return "mdrfoi"
         if "patient" in base:
             return "patient"
-        if "problem" in base:
-            return "problem"
+        if "device" in base or "dev" in base:
+            return "device"
 
         header_upper = header_line.upper()
-        if "BRAND_NAME" in header_upper or "GENERIC_NAME" in header_upper:
-            return "device"
+        if "DEVICE_PROBLEM_CODE" in header_upper:
+            return "problem"
         if "FOI_TEXT" in header_upper or "MDR_TEXT_KEY" in header_upper:
             return "foitext"
+        if "BRAND_NAME" in header_upper or "GENERIC_NAME" in header_upper:
+            return "device"
         if "EVENT_TYPE" in header_upper or "DATE_RECEIVED" in header_upper:
             return "mdrfoi"
         return "unknown"
@@ -471,37 +803,31 @@ class MDRDatabase:
                 CREATE TABLE IF NOT EXISTS mdr_device (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     mdr_report_key TEXT NOT NULL,
+                    device_sequence_no TEXT DEFAULT '',
                     brand_name TEXT,
                     generic_name TEXT,
                     model_number TEXT,
                     product_code TEXT,
                     manufacturer_name TEXT,
                     pma_pmn_num TEXT,
-                    udi_di TEXT
+                    udi_di TEXT,
+                    row_hash TEXT DEFAULT ''
                 )
             """)
 
-            # Check and run column migrations if existing database tables lack newer linkage keys
-            try:
-                cols_m = [c[1] for c in conn.execute("PRAGMA table_info(mdr_master)").fetchall()]
-                if "report_number" not in cols_m:
-                    conn.execute("ALTER TABLE mdr_master ADD COLUMN report_number TEXT")
-                cols_d = [c[1] for c in conn.execute("PRAGMA table_info(mdr_device)").fetchall()]
-                if "pma_pmn_num" not in cols_d:
-                    conn.execute("ALTER TABLE mdr_device ADD COLUMN pma_pmn_num TEXT")
-                if "udi_di" not in cols_d:
-                    conn.execute("ALTER TABLE mdr_device ADD COLUMN udi_di TEXT")
-            except Exception:
-                pass
-
-            # 3. Narrative Text Table
+            # 3. Narrative Text Table (preserves MDR_TEXT_KEY, follow-up provenance, and historical revisions)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS mdr_text (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     mdr_report_key TEXT NOT NULL,
+                    mdr_text_key TEXT DEFAULT '',
                     text_type_code TEXT,
+                    patient_sequence_number TEXT DEFAULT '',
                     date_report TEXT,
-                    foi_text TEXT
+                    foi_text TEXT,
+                    source_file TEXT DEFAULT '',
+                    edition_date TEXT DEFAULT '',
+                    text_hash TEXT DEFAULT ''
                 )
             """)
 
@@ -521,11 +847,47 @@ class MDRDatabase:
                     num_other INTEGER,
                     cleaned_narrative TEXT,
                     extracted_at TEXT,
-                    project_name TEXT
+                    project_name TEXT,
+                    narrative_count INTEGER DEFAULT 0,
+                    narrative_fingerprint TEXT DEFAULT ''
                 )
             """)
+
+            # Run seamless additive column migrations on existing databases
             try:
-                conn.execute("ALTER TABLE extracted_reports ADD COLUMN project_name TEXT")
+                cols_m = [c[1] for c in conn.execute("PRAGMA table_info(mdr_master)").fetchall()]
+                if "report_number" not in cols_m:
+                    conn.execute("ALTER TABLE mdr_master ADD COLUMN report_number TEXT")
+
+                cols_d = [c[1] for c in conn.execute("PRAGMA table_info(mdr_device)").fetchall()]
+                if "pma_pmn_num" not in cols_d:
+                    conn.execute("ALTER TABLE mdr_device ADD COLUMN pma_pmn_num TEXT")
+                if "udi_di" not in cols_d:
+                    conn.execute("ALTER TABLE mdr_device ADD COLUMN udi_di TEXT")
+                if "device_sequence_no" not in cols_d:
+                    conn.execute("ALTER TABLE mdr_device ADD COLUMN device_sequence_no TEXT DEFAULT ''")
+                if "row_hash" not in cols_d:
+                    conn.execute("ALTER TABLE mdr_device ADD COLUMN row_hash TEXT DEFAULT ''")
+
+                cols_t = [c[1] for c in conn.execute("PRAGMA table_info(mdr_text)").fetchall()]
+                if "mdr_text_key" not in cols_t:
+                    conn.execute("ALTER TABLE mdr_text ADD COLUMN mdr_text_key TEXT DEFAULT ''")
+                if "patient_sequence_number" not in cols_t:
+                    conn.execute("ALTER TABLE mdr_text ADD COLUMN patient_sequence_number TEXT DEFAULT ''")
+                if "source_file" not in cols_t:
+                    conn.execute("ALTER TABLE mdr_text ADD COLUMN source_file TEXT DEFAULT ''")
+                if "edition_date" not in cols_t:
+                    conn.execute("ALTER TABLE mdr_text ADD COLUMN edition_date TEXT DEFAULT ''")
+                if "text_hash" not in cols_t:
+                    conn.execute("ALTER TABLE mdr_text ADD COLUMN text_hash TEXT DEFAULT ''")
+
+                cols_ex = [c[1] for c in conn.execute("PRAGMA table_info(extracted_reports)").fetchall()]
+                if "project_name" not in cols_ex:
+                    conn.execute("ALTER TABLE extracted_reports ADD COLUMN project_name TEXT")
+                if "narrative_count" not in cols_ex:
+                    conn.execute("ALTER TABLE extracted_reports ADD COLUMN narrative_count INTEGER DEFAULT 0")
+                if "narrative_fingerprint" not in cols_ex:
+                    conn.execute("ALTER TABLE extracted_reports ADD COLUMN narrative_fingerprint TEXT DEFAULT ''")
             except Exception:
                 pass
 
@@ -559,8 +921,25 @@ class MDRDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_device_pcode ON mdr_device(product_code)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_device_brand ON mdr_device(brand_name)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_text_key ON mdr_text(mdr_report_key)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_text_mdr_text_key ON mdr_text(mdr_text_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_master_event ON mdr_master(event_type)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_master_date ON mdr_master(date_received)")
+
+            # Deduplication indexes (allow multiple revisions per mdr_text_key when text differs,
+            # while preventing duplicate rows across overlapping Add/Change/annual syncs)
+            try:
+                conn.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_text_dedup
+                    ON mdr_text(mdr_report_key, mdr_text_key, text_hash)
+                    WHERE text_hash != ''
+                """)
+                conn.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_dedup
+                    ON mdr_device(mdr_report_key, device_sequence_no, row_hash)
+                    WHERE row_hash != ''
+                """)
+            except Exception:
+                pass
 
             # Extraction Storage Indexes
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ex_reports_pcode ON extracted_reports(product_code)")
@@ -575,7 +954,30 @@ class MDRDatabase:
                 CREATE TABLE IF NOT EXISTS mdr_sync_log (
                     filename TEXT PRIMARY KEY,
                     file_size INTEGER NOT NULL,
+                    file_sha256 TEXT DEFAULT '',
                     row_count INTEGER NOT NULL,
+                    edition_date TEXT DEFAULT '',
+                    ingested_at TEXT NOT NULL
+                )
+            """)
+            try:
+                cols_s = [c[1] for c in conn.execute("PRAGMA table_info(mdr_sync_log)").fetchall()]
+                if "file_sha256" not in cols_s:
+                    conn.execute("ALTER TABLE mdr_sync_log ADD COLUMN file_sha256 TEXT DEFAULT ''")
+                if "edition_date" not in cols_s:
+                    conn.execute("ALTER TABLE mdr_sync_log ADD COLUMN edition_date TEXT DEFAULT ''")
+            except Exception:
+                pass
+
+            # Append-only edition audit trail recording every distinct synced FDA edition
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS mdr_editions_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filename TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    file_sha256 TEXT DEFAULT '',
+                    row_count INTEGER NOT NULL,
+                    edition_date TEXT DEFAULT '',
                     ingested_at TEXT NOT NULL
                 )
             """)
@@ -584,23 +986,39 @@ class MDRDatabase:
         finally:
             conn.close()
 
-    def ingest_txt(self, filepath: str, chunk_size: int = 15000, force: bool = False, verbose: bool = True) -> int:
+    def ingest_txt(
+        self,
+        filepath: str,
+        chunk_size: int = 15000,
+        force: bool = False,
+        verbose: bool = True,
+        edition_date: Optional[str] = None,
+    ) -> int:
         """
-        Parses and ingests a single .txt flat file into the database.
-        Checks mdr_sync_log to skip already-ingested files unless force=True.
-        Returns number of rows ingested.
+        Parses and ingests a single .txt flat file into the database with content-hash
+        deduplication and edition provenance tracking.
+        - Identical files (matching filename, size, and SHA-256) are skipped unless force=True.
+        - New and revised follow-up narratives (e.g. from foitextAdd.txt / foitextChange.txt)
+          are inserted without duplicating existing identical text or erasing earlier revisions.
+        Returns number of rows processed.
         """
         filename = os.path.basename(filepath)
         file_size = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+        file_sha256 = _sha256_file(filepath) if os.path.exists(filepath) else ""
+        ingested_at = datetime.now(timezone.utc).isoformat()
+        eff_edition_date = edition_date or ingested_at
 
         conn = self._get_connection()
         try:
             if not force:
                 row = conn.execute(
-                    "SELECT row_count FROM mdr_sync_log WHERE filename = ? AND file_size = ?",
+                    """
+                    SELECT row_count, file_sha256 FROM mdr_sync_log
+                    WHERE filename = ? AND file_size = ?
+                    """,
                     (filename, file_size),
                 ).fetchone()
-                if row:
+                if row and (not row[1] or row[1] == file_sha256):
                     if verbose:
                         print(f"File {filename} is already ingested ({row[0]:,} rows). Skipping.")
                     return 0
@@ -608,37 +1026,49 @@ class MDRDatabase:
             total_rows = 0
             for file_type, batch in MDRParser.stream_rows(filepath, chunk_size=chunk_size):
                 if file_type == "device":
-                    records = [
-                        (
-                            row.get("MDR_REPORT_KEY", ""),
-                            row.get("BRAND_NAME", ""),
-                            row.get("GENERIC_NAME", ""),
-                            row.get("MODEL_NUMBER", ""),
-                            row.get("DEVICE_REPORT_PRODUCT_CODE", row.get("PRODUCT_CODE", "")),
-                            row.get("MANUFACTURER_D_NAME", ""),
-                            row.get("PMA_PMN_NUM", ""),
-                            row.get("UDI-DI", row.get("UDI_DI", row.get("UDI-PUBLIC", row.get("UDI_PUBLIC", "")))),
-                        )
-                        for row in batch if row.get("MDR_REPORT_KEY")
-                    ]
+                    records = []
+                    for row in batch:
+                        mkey = row.get("MDR_REPORT_KEY", "")
+                        if not mkey:
+                            continue
+                        seq_no = row.get("DEVICE_SEQUENCE_NO", row.get("DEVICE_SEQUENCE_NUMBER", ""))
+                        brand = row.get("BRAND_NAME", "")
+                        generic = row.get("GENERIC_NAME", "")
+                        model = row.get("MODEL_NUMBER", "")
+                        pcode = row.get("DEVICE_REPORT_PRODUCT_CODE", row.get("PRODUCT_CODE", ""))
+                        mfg = row.get("MANUFACTURER_D_NAME", "")
+                        pma = row.get("PMA_PMN_NUM", "")
+                        udi = row.get("UDI-DI", row.get("UDI_DI", row.get("UDI-PUBLIC", row.get("UDI_PUBLIC", ""))))
+                        rhash = _sha256_text("|".join([brand, generic, model, pcode, mfg, pma, udi]))
+                        records.append((mkey, seq_no, brand, generic, model, pcode, mfg, pma, udi, rhash))
                     conn.executemany("""
-                        INSERT INTO mdr_device (mdr_report_key, brand_name, generic_name, model_number, product_code, manufacturer_name, pma_pmn_num, udi_di)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO mdr_device (
+                            mdr_report_key, device_sequence_no, brand_name, generic_name,
+                            model_number, product_code, manufacturer_name, pma_pmn_num, udi_di, row_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, records)
 
                 elif file_type == "foitext":
-                    records = [
-                        (
-                            row.get("MDR_REPORT_KEY", ""),
-                            row.get("TEXT_TYPE_CODE", ""),
-                            row.get("DATE_REPORT", ""),
-                            row.get("FOI_TEXT", ""),
-                        )
-                        for row in batch if row.get("MDR_REPORT_KEY") and row.get("FOI_TEXT")
-                    ]
+                    records = []
+                    for row in batch:
+                        mkey = row.get("MDR_REPORT_KEY", "")
+                        foi_text = row.get("FOI_TEXT", "")
+                        if not mkey or not foi_text:
+                            continue
+                        text_key = row.get("MDR_TEXT_KEY", "")
+                        text_type = row.get("TEXT_TYPE_CODE", "")
+                        pat_seq = row.get("PATIENT_SEQUENCE_NUMBER", "")
+                        date_rep = row.get("DATE_REPORT", "")
+                        thash = _sha256_text(foi_text)
+                        records.append((
+                            mkey, text_key, text_type, pat_seq, date_rep,
+                            foi_text, filename, eff_edition_date, thash,
+                        ))
                     conn.executemany("""
-                        INSERT INTO mdr_text (mdr_report_key, text_type_code, date_report, foi_text)
-                        VALUES (?, ?, ?, ?)
+                        INSERT OR IGNORE INTO mdr_text (
+                            mdr_report_key, mdr_text_key, text_type_code, patient_sequence_number,
+                            date_report, foi_text, source_file, edition_date, text_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, records)
 
                 elif file_type == "mdrfoi":
@@ -669,14 +1099,51 @@ class MDRDatabase:
                     print(f"\r   -> Ingested {total_rows:,} rows from {os.path.basename(filepath)}...", end="", flush=True)
 
             conn.execute("""
-                INSERT OR REPLACE INTO mdr_sync_log (filename, file_size, row_count, ingested_at)
-                VALUES (?, ?, ?, ?)
-            """, (filename, file_size, total_rows, datetime.now(timezone.utc).isoformat()))
+                INSERT OR REPLACE INTO mdr_sync_log (
+                    filename, file_size, file_sha256, row_count, edition_date, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+            """, (filename, file_size, file_sha256, total_rows, eff_edition_date, ingested_at))
+            conn.execute("""
+                INSERT INTO mdr_editions_log (
+                    filename, file_size, file_sha256, row_count, edition_date, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+            """, (filename, file_size, file_sha256, total_rows, eff_edition_date, ingested_at))
             conn.commit()
 
             if verbose:
                 print()
             return total_rows
+        finally:
+            conn.close()
+
+    def get_sync_history(self, filename: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns the chronological audit trail of all ingested FDA file editions."""
+        conn = self._get_connection()
+        try:
+            if filename:
+                rows = conn.execute("""
+                    SELECT filename, file_size, file_sha256, row_count, edition_date, ingested_at
+                    FROM mdr_editions_log
+                    WHERE filename = ?
+                    ORDER BY id
+                """, (filename,)).fetchall()
+            else:
+                rows = conn.execute("""
+                    SELECT filename, file_size, file_sha256, row_count, edition_date, ingested_at
+                    FROM mdr_editions_log
+                    ORDER BY id
+                """).fetchall()
+            return [
+                {
+                    "filename": r[0],
+                    "file_size": r[1],
+                    "file_sha256": r[2],
+                    "row_count": r[3],
+                    "edition_date": r[4],
+                    "ingested_at": r[5],
+                }
+                for r in rows
+            ]
         finally:
             conn.close()
 
@@ -687,28 +1154,50 @@ class MDRDatabase:
         download_dir: str = "data/mdr_downloads",
         force: bool = False,
         verbose: bool = True,
+        include_updates: bool = True,
+        preserve_editions: bool = True,
     ) -> Dict[str, Any]:
         """
-        One-stop automation: Resolves archives, downloads, unzips, and ingests into database.
-        Includes delta checks to skip files already downloaded and ingested.
+        One-stop automation: Resolves archives (including Add/Change follow-up deltas),
+        downloads with edition archiving, unzips updated archives, and ingests in
+        chronological order (historical -> current -> Add -> Change).
         """
-        downloader = MDRDownloader(download_dir=download_dir)
-        archives = MDRCatalog.resolve_archives(years=years, file_types=file_types)
+        downloader = MDRDownloader(
+            download_dir=download_dir,
+            preserve_editions=preserve_editions,
+        )
+        archives = MDRCatalog.resolve_archives(
+            years=years,
+            file_types=file_types,
+            include_updates=include_updates,
+        )
 
         if verbose:
-            print(f"Syncing {len(archives)} FDA MDR archives for years={years} (force={force})...")
+            print(
+                f"Syncing {len(archives)} FDA MDR archives for years={years} "
+                f"(include_updates={include_updates}, preserve_editions={preserve_editions}, force={force})..."
+            )
 
-        txt_files = downloader.fetch_archives(archives, force=force, verbose=verbose)
+        fetched_items = downloader.fetch_archives_with_metadata(archives, force=force, verbose=verbose)
 
         if verbose:
-            print(f"\nIngesting {len(txt_files)} extracted flat files into {self.db_path}...")
+            print(f"\nIngesting {len(fetched_items)} extracted flat files into {self.db_path}...")
 
         total_rows = 0
-        for txt in txt_files:
-            total_rows += self.ingest_txt(txt, force=force, verbose=verbose)
+        editions_archived = 0
+        for item in fetched_items:
+            if item.get("was_updated") and item.get("archive_path"):
+                editions_archived += 1
+            total_rows += self.ingest_txt(
+                item["txt_path"],
+                force=force,
+                verbose=verbose,
+                edition_date=item.get("edition_date"),
+            )
 
         stats = self.stats()
         stats["total_rows_ingested_this_sync"] = total_rows
+        stats["editions_archived_this_sync"] = editions_archived
         return stats
 
     def close(self):
@@ -766,6 +1255,62 @@ class MDRDatabase:
     # =========================================================================
     # QUERY & STREAMING INTERFACE
     # =========================================================================
+
+    @staticmethod
+    def _text_source_sql(latest_edition_only: bool = False) -> str:
+        """Returns the FROM clause source for mdr_text, optionally keeping only the newest edition per mdr_text_key."""
+        if not latest_edition_only:
+            return "mdr_text"
+        return """(
+            SELECT * FROM (
+                SELECT
+                    id, mdr_report_key, mdr_text_key, text_type_code,
+                    patient_sequence_number, date_report, foi_text,
+                    source_file, edition_date, text_hash,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY mdr_report_key,
+                        CASE WHEN COALESCE(mdr_text_key, '') != '' THEN mdr_text_key ELSE '__id_' || CAST(id AS TEXT) END
+                        ORDER BY COALESCE(edition_date, '') DESC, id DESC
+                    ) AS _rn
+                FROM mdr_text
+                WHERE foi_text IS NOT NULL AND foi_text != ''
+            ) WHERE _rn = 1
+        )"""
+
+    @classmethod
+    def _text_aggregation_subquery(cls, latest_edition_only: bool = False) -> str:
+        """
+        Builds a deterministic narrative aggregation subquery returning
+        (mdr_report_key, full_narrative, narrative_count, narrative_fingerprint)
+        ordered by D -> E -> N, report date, mdr_text_key, edition_date, id.
+        """
+        src = cls._text_source_sql(latest_edition_only=latest_edition_only)
+        fp_expr = "COALESCE(NULLIF(SUBSTR(text_hash, 1, 16), ''), CAST(id AS TEXT))"
+        if sqlite3.sqlite_version_info >= (3, 44, 0):
+            return f"""(
+                SELECT
+                    mdr_report_key,
+                    GROUP_CONCAT(foi_text, char(10) || char(10) ORDER BY {_TEXT_ORDER_SQL}) AS full_narrative,
+                    COUNT(*) AS narrative_count,
+                    GROUP_CONCAT({fp_expr}, '|' ORDER BY {_TEXT_ORDER_SQL}) AS narrative_fingerprint
+                FROM {src}
+                WHERE foi_text IS NOT NULL AND foi_text != ''
+                GROUP BY mdr_report_key
+            )"""
+        return f"""(
+            SELECT
+                mdr_report_key,
+                GROUP_CONCAT(foi_text, char(10) || char(10)) AS full_narrative,
+                COUNT(*) AS narrative_count,
+                GROUP_CONCAT({fp_expr}, '|') AS narrative_fingerprint
+            FROM (
+                SELECT mdr_report_key, foi_text, text_hash, id
+                FROM {src}
+                WHERE foi_text IS NOT NULL AND foi_text != ''
+                ORDER BY mdr_report_key, {_TEXT_ORDER_SQL}
+            )
+            GROUP BY mdr_report_key
+        )"""
 
     def _build_query_filter(
         self,
@@ -825,7 +1370,10 @@ class MDRDatabase:
         anti_join = ""
         if only_unextracted:
             anti_join = "LEFT JOIN extracted_reports ex ON d.mdr_report_key = ex.mdr_report_key"
-            where_clauses.append("ex.mdr_report_key IS NULL")
+            where_clauses.append(
+                "(ex.mdr_report_key IS NULL OR "
+                "(COALESCE(ex.narrative_fingerprint, '') != '' AND ex.narrative_fingerprint != t.narrative_fingerprint))"
+            )
 
         return anti_join, " AND ".join(where_clauses), params
 
@@ -839,6 +1387,7 @@ class MDRDatabase:
         mdr_report_keys: Optional[Sequence[str]] = None,
         only_unextracted: bool = False,
         product_codes: Optional[Sequence[str]] = None,
+        latest_edition_only: bool = False,
     ) -> int:
         """Counts distinct reports matching criteria."""
         anti_join, where_sql, params = self._build_query_filter(
@@ -851,14 +1400,10 @@ class MDRDatabase:
             only_unextracted=only_unextracted,
             product_codes=product_codes,
         )
+        text_agg = self._text_aggregation_subquery(latest_edition_only=latest_edition_only)
         sql = f"""
             SELECT COUNT(DISTINCT d.mdr_report_key)
-            FROM (
-                SELECT mdr_report_key, GROUP_CONCAT(foi_text, char(10) || char(10)) AS full_narrative
-                FROM mdr_text
-                WHERE foi_text IS NOT NULL AND foi_text != ''
-                GROUP BY mdr_report_key
-            ) t
+            FROM {text_agg} t
             JOIN mdr_device d ON t.mdr_report_key = d.mdr_report_key
             LEFT JOIN mdr_master m ON d.mdr_report_key = m.mdr_report_key
             {anti_join}
@@ -883,12 +1428,13 @@ class MDRDatabase:
         limit: Optional[int] = None,
         chunk_size: int = 2000,
         product_codes: Optional[Sequence[str]] = None,
+        latest_edition_only: bool = False,
     ) -> Generator[MAUDERecordInput, None, None]:
         """
         Streams joined, fully-populated MAUDERecordInput instances on-the-fly.
         Memory-constant streaming: executes on disk via indexed joins.
-        Safely aggregates narrative texts per report key without cartesian inflation
-        from multi-device reports.
+        Aggregates initial and follow-up narratives per report key in deterministic
+        chronological order (D -> E -> N) without cartesian inflation from multi-device reports.
         """
         conn = self._get_connection()
         anti_join, where_sql, params = self._build_query_filter(
@@ -903,6 +1449,7 @@ class MDRDatabase:
         )
 
         limit_sql = f"LIMIT {limit}" if limit is not None else ""
+        text_agg = self._text_aggregation_subquery(latest_edition_only=latest_edition_only)
 
         sql = f"""
             SELECT
@@ -911,12 +1458,7 @@ class MDRDatabase:
                 d.product_code,
                 COALESCE(m.event_type, 'Unknown') as event_type,
                 t.full_narrative
-            FROM (
-                SELECT mdr_report_key, GROUP_CONCAT(foi_text, char(10) || char(10)) AS full_narrative
-                FROM mdr_text
-                WHERE foi_text IS NOT NULL AND foi_text != ''
-                GROUP BY mdr_report_key
-            ) t
+            FROM {text_agg} t
             JOIN mdr_device d ON t.mdr_report_key = d.mdr_report_key
             LEFT JOIN mdr_master m ON d.mdr_report_key = m.mdr_report_key
             {anti_join}
@@ -963,6 +1505,7 @@ class MDRDatabase:
         mdr_report_keys: Optional[Sequence[str]] = None,
         only_unextracted: bool = False,
         limit: int = 100,
+        latest_edition_only: bool = False,
     ) -> List[MAUDERecordInput]:
         """Convenience method returning a list of matched MAUDERecordInput objects."""
         return list(self.stream_records(
@@ -974,17 +1517,78 @@ class MDRDatabase:
             mdr_report_keys=mdr_report_keys,
             only_unextracted=only_unextracted,
             limit=limit,
+            latest_edition_only=latest_edition_only,
         ))
 
-    def get_record(self, mdr_report_key: str) -> Optional[MAUDERecordInput]:
+    def get_record(
+        self,
+        mdr_report_key: str,
+        latest_edition_only: bool = False,
+    ) -> Optional[MAUDERecordInput]:
         """Looks up a single MAUDERecordInput by its report key."""
-        records = self.query_records(mdr_report_key=mdr_report_key, limit=1)
+        records = self.query_records(
+            mdr_report_key=mdr_report_key,
+            limit=1,
+            latest_edition_only=latest_edition_only,
+        )
         return records[0] if records else None
 
-    def get_metadata(self, mdr_report_key: str) -> Optional[Dict[str, Any]]:
+    def get_narratives(
+        self,
+        mdr_report_key: str,
+        latest_edition_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns all ordered narrative entries (initial event descriptions, follow-ups,
+        manufacturer evaluations, and preserved historical editions) for a report key.
+
+        Args:
+            mdr_report_key: Target FDA MDR report key.
+            latest_edition_only: If False (default), returns every distinct narrative chunk
+                and historical edition preserved across syncs. If True, keeps only the newest
+                edition for each distinct mdr_text_key while still retaining all distinct
+                follow-up chunks.
+        """
+        src = self._text_source_sql(latest_edition_only=latest_edition_only)
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    mdr_text_key, text_type_code, patient_sequence_number,
+                    date_report, source_file, edition_date, foi_text
+                FROM {src}
+                WHERE mdr_report_key = ?
+                ORDER BY {_TEXT_ORDER_SQL}
+                """,
+                (str(mdr_report_key),),
+            ).fetchall()
+            return [
+                {
+                    "mdr_text_key": r[0] or None,
+                    "text_type_code": r[1],
+                    "text_type_label": TEXT_TYPE_LABELS.get((r[1] or "").upper(), "Other / Unknown"),
+                    "patient_sequence_number": r[2] or None,
+                    "date_report": r[3] or None,
+                    "source_file": r[4] or None,
+                    "edition_date": r[5] or None,
+                    "is_followup": _is_followup_narrative(r[1], r[4]),
+                    "foi_text": r[6],
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def get_metadata(
+        self,
+        mdr_report_key: str,
+        latest_edition_only: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """
         Looks up full raw MDR relational metadata for a specific report key.
-        Returns dictionary with master event details, device specifications, and raw narrative chunks.
+        Returns dictionary with master event details, device specifications, and
+        chronologically ordered narrative chunks with follow-up and edition provenance.
         """
         conn = self._get_connection()
         try:
@@ -1002,11 +1606,18 @@ class MDRDatabase:
             """, (str(mdr_report_key),)).fetchall()
             first_dev = dev_rows[0] if dev_rows else None
 
-            text_rows = conn.execute("""
-                SELECT text_type_code, date_report, foi_text
-                FROM mdr_text WHERE mdr_report_key = ?
-                ORDER BY id
-            """, (str(mdr_report_key),)).fetchall()
+            src = self._text_source_sql(latest_edition_only=latest_edition_only)
+            text_rows = conn.execute(
+                f"""
+                SELECT
+                    mdr_text_key, text_type_code, patient_sequence_number,
+                    date_report, source_file, edition_date, foi_text
+                FROM {src}
+                WHERE mdr_report_key = ?
+                ORDER BY {_TEXT_ORDER_SQL}
+                """,
+                (str(mdr_report_key),),
+            ).fetchall()
 
             if not master_row and not dev_rows and not text_rows:
                 return None
@@ -1042,7 +1653,17 @@ class MDRDatabase:
                 "udi_di": first_dev[6] if first_dev else None,
                 "devices": devices,
                 "narratives": [
-                    {"text_type_code": t[0], "date_report": t[1], "foi_text": t[2]}
+                    {
+                        "mdr_text_key": t[0] or None,
+                        "text_type_code": t[1],
+                        "text_type_label": TEXT_TYPE_LABELS.get((t[1] or "").upper(), "Other / Unknown"),
+                        "patient_sequence_number": t[2] or None,
+                        "date_report": t[3] or None,
+                        "source_file": t[4] or None,
+                        "edition_date": t[5] or None,
+                        "is_followup": _is_followup_narrative(t[1], t[4]),
+                        "foi_text": t[6],
+                    }
                     for t in text_rows
                 ],
             }
@@ -1066,65 +1687,89 @@ class MDRDatabase:
         report_records = []
         finding_records = []
 
-        for out in outputs:
-            report_records.append((
-                out.mdr_report_key,
-                out.brand_name or None,
-                out.product_code or None,
-                out.event_type or "Unknown",
-                out.execution_path.value if hasattr(out.execution_path, "value") else str(out.execution_path),
-                out.processing_time_ms,
-                len(out.operational_problems),
-                len(out.manufacturing_issues),
-                len(out.adverse_events),
-                len(out.clinical_interventions),
-                len(out.other),
-                out.cleaned_narrative,
-                now_iso,
-                out.project_name or None,
-            ))
-
-            all_findings = (
-                out.operational_problems
-                + out.manufacturing_issues
-                + out.adverse_events
-                + out.clinical_interventions
-                + out.other
-            )
-
-            for f in all_findings:
-                norm = f.normalized_terms[0] if f.normalized_terms else None
-                finding_records.append((
-                    f.id or "",
-                    out.mdr_report_key,
-                    f.category.value if hasattr(f.category, "value") else str(f.category),
-                    f.verbatim_span,
-                    f.start_char,
-                    f.end_char,
-                    f.temporal_timing.value if hasattr(f.temporal_timing, "value") else str(f.temporal_timing),
-                    f.confidence,
-                    f.affected_component or None,
-                    f.failure_mode or None,
-                    json.dumps(f.aliases),
-                    f.triggered_by or None,
-                    norm.code if norm else None,
-                    norm.preferred_term if norm else None,
-                    norm.ontology if norm else None,
-                    norm.similarity_score if norm else None,
-                    json.dumps(f.details),
-                    json.dumps([t.model_dump() for t in f.normalized_terms]),
-                ))
-
         conn = self._get_connection()
         try:
+            # Capture current narrative count & fingerprint per report key so future
+            # follow-up narratives (from foitextAdd/foitextChange) automatically trigger re-extraction.
+            fp_map: Dict[str, Tuple[int, str]] = {}
+            all_keys = list({out.mdr_report_key for out in outputs if out.mdr_report_key})
+            if all_keys:
+                text_agg_sql = self._text_aggregation_subquery(latest_edition_only=False)
+                for i in range(0, len(all_keys), 900):
+                    chunk_keys = all_keys[i : i + 900]
+                    placeholders = ",".join("?" for _ in chunk_keys)
+                    rows = conn.execute(
+                        f"""
+                        SELECT mdr_report_key, narrative_count, narrative_fingerprint
+                        FROM {text_agg_sql}
+                        WHERE mdr_report_key IN ({placeholders})
+                        """,
+                        chunk_keys,
+                    ).fetchall()
+                    for mkey, ncount, nfp in rows:
+                        fp_map[str(mkey)] = (int(ncount or 0), str(nfp or ""))
+
+            for out in outputs:
+                n_count, n_fp = fp_map.get(str(out.mdr_report_key), (0, ""))
+                report_records.append((
+                    out.mdr_report_key,
+                    out.brand_name or None,
+                    out.product_code or None,
+                    out.event_type or "Unknown",
+                    out.execution_path.value if hasattr(out.execution_path, "value") else str(out.execution_path),
+                    out.processing_time_ms,
+                    len(out.operational_problems),
+                    len(out.manufacturing_issues),
+                    len(out.adverse_events),
+                    len(out.clinical_interventions),
+                    len(out.other),
+                    out.cleaned_narrative,
+                    now_iso,
+                    out.project_name or None,
+                    n_count,
+                    n_fp,
+                ))
+
+                all_findings = (
+                    out.operational_problems
+                    + out.manufacturing_issues
+                    + out.adverse_events
+                    + out.clinical_interventions
+                    + out.other
+                )
+
+                for f in all_findings:
+                    norm = f.normalized_terms[0] if f.normalized_terms else None
+                    finding_records.append((
+                        f.id or "",
+                        out.mdr_report_key,
+                        f.category.value if hasattr(f.category, "value") else str(f.category),
+                        f.verbatim_span,
+                        f.start_char,
+                        f.end_char,
+                        f.temporal_timing.value if hasattr(f.temporal_timing, "value") else str(f.temporal_timing),
+                        f.confidence,
+                        f.affected_component or None,
+                        f.failure_mode or None,
+                        json.dumps(f.aliases),
+                        f.triggered_by or None,
+                        norm.code if norm else None,
+                        norm.preferred_term if norm else None,
+                        norm.ontology if norm else None,
+                        norm.similarity_score if norm else None,
+                        json.dumps(f.details),
+                        json.dumps([t.model_dump() for t in f.normalized_terms]),
+                    ))
+
             conn.executemany("""
                 INSERT OR REPLACE INTO extracted_reports (
                     mdr_report_key, brand_name, product_code, event_type,
                     execution_path, processing_time_ms,
                     num_operational_problems, num_manufacturing_issues,
                     num_adverse_events, num_clinical_interventions, num_other,
-                    cleaned_narrative, extracted_at, project_name
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cleaned_narrative, extracted_at, project_name,
+                    narrative_count, narrative_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, report_records)
 
             keys_to_clean = [(r[0],) for r in report_records]
@@ -1590,11 +2235,20 @@ def init_mdr_database(
     sync: bool = False,
     download_dir: str = "data/mdr_downloads",
     verbose: bool = True,
+    include_updates: bool = True,
+    preserve_editions: bool = True,
 ) -> MDRDatabase:
     """
     Initializes or opens an MDR database and extraction store.
     """
     db = MDRDatabase(db_path=db_path)
     if sync:
-        db.sync(years=years, file_types=file_types, download_dir=download_dir, verbose=verbose)
+        db.sync(
+            years=years,
+            file_types=file_types,
+            download_dir=download_dir,
+            verbose=verbose,
+            include_updates=include_updates,
+            preserve_editions=preserve_editions,
+        )
     return db

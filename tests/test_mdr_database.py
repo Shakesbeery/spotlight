@@ -3,13 +3,18 @@ Unit tests for MDR Database module: Catalog resolution, pipe parsing, relational
 and streaming query execution.
 """
 
+import io
 import os
 import tempfile
+import zipfile
+from unittest.mock import patch
 import pytest
 import spotlight
 from spotlight.schemas import MAUDERecordInput
 from spotlight.mdr_database import (
     MDRCatalog,
+    MDRDownloader,
+    MDRFileInfo,
     MDRParser,
     MDRDatabase,
     init_mdr_database,
@@ -456,5 +461,290 @@ def test_multi_device_narrative_deduplication_and_metadata():
         assert "Device Main" in dev_brands
         assert "Device Secondary" in dev_brands
 
+        db.close()
+
+
+def test_mdr_catalog_includes_updates_and_chronological_order():
+    """Verifies MDRCatalog resolves Add/Change update deltas and historical thru files in base -> add -> change order."""
+    archives = MDRCatalog.resolve_archives(
+        years=[2024],
+        file_types=["mdrfoi", "device", "foitext", "patient", "problem"],
+        include_updates=True,
+    )
+    filenames = [a.filename for a in archives]
+
+    # Base historical/annual files
+    assert f"mdrfoithru{MDRCatalog.CURRENT_YEAR - 1}.zip" in filenames
+    assert "device2024.zip" in filenames
+    assert "foitext2024.zip" in filenames
+    assert f"patientthru{MDRCatalog.CURRENT_YEAR - 1}.zip" in filenames
+    assert "foidevproblem.zip" in filenames
+
+    # Monthly Add and Change delta files
+    for expected in (
+        "mdrfoiAdd.zip",
+        "mdrfoiChange.zip",
+        "deviceAdd.zip",
+        "deviceChange.zip",
+        "foitextAdd.zip",
+        "foitextChange.zip",
+        "patientAdd.zip",
+        "patientChange.zip",
+    ):
+        assert expected in filenames
+
+    # Strict base -> add -> change ordering
+    role_order = {"base": 0, "add": 1, "change": 2}
+    ranks = [role_order[a.role] for a in archives]
+    assert ranks == sorted(ranks)
+
+    # include_updates=False excludes Add/Change deltas
+    base_only = MDRCatalog.resolve_archives(
+        years=[2024],
+        file_types=["mdrfoi", "device", "foitext"],
+        include_updates=False,
+    )
+    assert all(a.role == "base" for a in base_only)
+    assert not any("Add.zip" in a.filename or "Change.zip" in a.filename for a in base_only)
+
+
+def test_mdr_parser_identifies_problem_and_update_files():
+    """Verifies MDRParser classifies foidevproblem.txt as problem (not device) and Add/Change files properly."""
+    assert MDRParser.identify_file_type("foidevproblem.txt") == "problem"
+    assert MDRParser.identify_file_type("unknown.txt", "MDR_REPORT_KEY|DEVICE_PROBLEM_CODE") == "problem"
+    assert MDRParser.identify_file_type("foitextAdd.txt") == "foitext"
+    assert MDRParser.identify_file_type("foitextChange.txt") == "foitext"
+    assert MDRParser.identify_file_type("deviceAdd.txt") == "device"
+    assert MDRParser.identify_file_type("deviceChange.txt") == "device"
+    assert MDRParser.identify_file_type("mdrfoiAdd.txt") == "mdrfoi"
+    assert MDRParser.identify_file_type("mdrfoiChange.txt") == "mdrfoi"
+
+
+def _build_zip_bytes(inner_filename: str, content: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(inner_filename, content.encode("latin-1"))
+    return buf.getvalue()
+
+
+def test_mdr_downloader_preserves_editions_and_reextracts_updates():
+    """Verifies MDRDownloader archives each downloaded FDA edition and re-extracts updated ZIPs over stale .txt files."""
+    ed1_text = "MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|DATE_REPORT|FOI_TEXT\nR1|T1|D|08/15/2025|Initial edition text.\n"
+    ed2_text = (
+        "MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|DATE_REPORT|FOI_TEXT\n"
+        "R1|T1|D|08/15/2025|Initial edition text.\n"
+        "R1|T2|N|09/20/2025|Follow-up narrative added in edition 2.\n"
+    )
+    editions_state = {
+        "bytes": _build_zip_bytes("foitextChange.txt", ed1_text),
+        "last_modified": "Mon, 01 Sep 2025 00:00:00 GMT",
+    }
+
+    class _FakeResponse:
+        def __init__(self, payload: bytes, last_mod: str, is_head: bool):
+            self._stream = io.BytesIO(b"" if is_head else payload)
+            self.headers = {
+                "Content-Length": str(len(payload)),
+                "Last-Modified": last_mod,
+            }
+
+        def read(self, n: int = -1) -> bytes:
+            return self._stream.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    def _fake_urlopen(req, timeout=30):
+        method = req.get_method() if hasattr(req, "get_method") else "GET"
+        return _FakeResponse(editions_state["bytes"], editions_state["last_modified"], is_head=(method == "HEAD"))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        downloader = MDRDownloader(download_dir=tmpdir, preserve_editions=True)
+        info = MDRFileInfo(
+            file_type="foitext",
+            year=None,
+            filename="foitextChange.zip",
+            url="https://www.accessdata.fda.gov/MAUDE/ftparea/foitextChange.zip",
+            role="change",
+        )
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            # Sync 1: downloads edition 1, extracts, and archives snapshot
+            res1 = downloader.fetch_archives_with_metadata([info], verbose=False)
+            assert len(res1) == 1
+            assert res1[0]["was_updated"] is True
+            assert res1[0]["archive_path"] is not None
+            assert os.path.exists(res1[0]["archive_path"])
+            with open(res1[0]["txt_path"], "r", encoding="latin-1") as f:
+                assert "Initial edition text." in f.read()
+
+            # Sync 2 (no remote change): skips re-download and does not duplicate edition archive
+            res2 = downloader.fetch_archives_with_metadata([info], verbose=False)
+            assert res2[0]["was_updated"] is False
+            assert len(downloader.list_editions("foitextChange.zip")) == 1
+
+            # Remote FDA edition updates (new Last-Modified + new follow-up payload)
+            editions_state["bytes"] = _build_zip_bytes("foitextChange.txt", ed2_text)
+            editions_state["last_modified"] = "Wed, 01 Oct 2025 00:00:00 GMT"
+
+            # Sync 3: downloads edition 2, preserves BOTH edition ZIPs, and re-extracts .txt
+            res3 = downloader.fetch_archives_with_metadata([info], verbose=False)
+            assert res3[0]["was_updated"] is True
+            with open(res3[0]["txt_path"], "r", encoding="latin-1") as f:
+                extracted_v2 = f.read()
+            assert "Follow-up narrative added in edition 2." in extracted_v2
+
+            editions = downloader.list_editions("foitextChange.zip")
+            assert len(editions) == 2
+            assert editions[0]["sha256"] != editions[1]["sha256"]
+            assert os.path.exists(editions[0]["archive_path"])
+            assert os.path.exists(editions[1]["archive_path"])
+
+
+def test_followup_narratives_dedup_ordering_and_edition_preservation():
+    """Verifies Add/Change ingestion deduplicates identical rows, orders D -> E -> N chronologically,
+    and preserves revised historical editions with provenance."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = MDRDatabase(db_path=os.path.join(tmpdir, "followup.db"))
+
+        dev_txt = os.path.join(tmpdir, "device2025.txt")
+        with open(dev_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|DEVICE_SEQUENCE_NO|BRAND_NAME|DEVICE_REPORT_PRODUCT_CODE\n")
+            f.write("R-FU-1|1|Stapler Pro|GAG\n")
+
+        mst_txt = os.path.join(tmpdir, "mdrfoi.txt")
+        with open(mst_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|EVENT_TYPE|DATE_RECEIVED\n")
+            f.write("R-FU-1|Injury|01/20/2025\n")
+
+        # Base annual file: initial Description (D)
+        base_txt = os.path.join(tmpdir, "foitext2025.txt")
+        with open(base_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|PATIENT_SEQUENCE_NUMBER|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-FU-1|100|D|1|01/15/2025|Initial event: stapler failed to deploy staples.\n")
+
+        # Add file repeating the exact same initial chunk (must not duplicate!)
+        add_txt = os.path.join(tmpdir, "foitextAdd.txt")
+        with open(add_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|PATIENT_SEQUENCE_NUMBER|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-FU-1|100|D|1|01/15/2025|Initial event: stapler failed to deploy staples.\n")
+
+        # Change file edition 1: arrives out of order (N before E) to verify D -> E -> N sorting
+        chg_txt = os.path.join(tmpdir, "foitextChange.txt")
+        with open(chg_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|PATIENT_SEQUENCE_NUMBER|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-FU-1|200|N|1|08/20/2025|Follow-up v1: patient readmitted for bleeding.\n")
+            f.write("R-FU-1|150|E|1|08/10/2025|Evaluation: returned stapler had bent firing rod.\n")
+
+        db.ingest_txt(dev_txt, verbose=False)
+        db.ingest_txt(mst_txt, verbose=False)
+        db.ingest_txt(base_txt, verbose=False, edition_date="2025-08-01T00:00:00+00:00")
+        db.ingest_txt(add_txt, verbose=False, edition_date="2025-08-15T00:00:00+00:00")
+        db.ingest_txt(chg_txt, verbose=False, edition_date="2025-09-01T00:00:00+00:00")
+
+        # Re-ingesting identical foitextChange.txt must skip and insert 0 duplicate rows
+        assert db.ingest_txt(chg_txt, verbose=False, edition_date="2025-09-02T00:00:00+00:00") == 0
+
+        # Change file edition 2: revises MDR_TEXT_KEY=200 and adds a later follow-up 300
+        with open(chg_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|PATIENT_SEQUENCE_NUMBER|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-FU-1|200|N|1|08/20/2025|Follow-up v2 (revised): patient readmitted and required transfusion.\n")
+            f.write("R-FU-1|300|N|1|01/15/2026|Final follow-up: patient recovered without sequelae.\n")
+
+        db.ingest_txt(chg_txt, verbose=False, edition_date="2026-02-01T00:00:00+00:00")
+
+        # All distinct chunks & preserved historical editions are retained in D -> E -> N chronological order
+        all_narrs = db.get_narratives("R-FU-1", latest_edition_only=False)
+        assert len(all_narrs) == 5
+        assert [n["text_type_code"] for n in all_narrs] == ["D", "E", "N", "N", "N"]
+        assert [n["mdr_text_key"] for n in all_narrs] == ["100", "150", "200", "200", "300"]
+        assert all_narrs[0]["is_followup"] is False
+        assert all_narrs[1]["is_followup"] is True
+        assert all_narrs[2]["edition_date"] == "2025-09-01T00:00:00+00:00"
+        assert all_narrs[3]["edition_date"] == "2026-02-01T00:00:00+00:00"
+        assert all_narrs[3]["source_file"] == "foitextChange.txt"
+
+        # latest_edition_only=True collapses superseded revisions of the same mdr_text_key
+        # while keeping every distinct follow-up narrative
+        latest_narrs = db.get_narratives("R-FU-1", latest_edition_only=True)
+        assert len(latest_narrs) == 4
+        assert [n["mdr_text_key"] for n in latest_narrs] == ["100", "150", "200", "300"]
+        assert "Follow-up v2 (revised)" in latest_narrs[2]["foi_text"]
+
+        # Streamed record concatenates narratives in D -> E -> N order without duplicates
+        rec = db.get_record("R-FU-1", latest_edition_only=True)
+        assert rec is not None
+        idx_d = rec.narrative_text.index("Initial event:")
+        idx_e = rec.narrative_text.index("Evaluation:")
+        idx_n2 = rec.narrative_text.index("Follow-up v2 (revised):")
+        idx_n3 = rec.narrative_text.index("Final follow-up:")
+        assert idx_d < idx_e < idx_n2 < idx_n3
+        assert rec.narrative_text.count("Initial event: stapler failed to deploy staples.") == 1
+
+        # Audit history records both editions of foitextChange.txt
+        history = db.get_sync_history("foitextChange.txt")
+        assert len(history) == 2
+        assert history[0]["file_sha256"] != history[1]["file_sha256"]
+        db.close()
+
+
+def test_followup_narrative_triggers_automatic_reextraction():
+    """Verifies that ingesting a new follow-up narrative automatically flags previously extracted
+    reports for delta re-extraction in orchestrate_pipeline(skip_already_extracted=True)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = MDRDatabase(db_path=os.path.join(tmpdir, "reextract.db"))
+        extractor = spotlight.get_default_extractor()
+
+        dev_txt = os.path.join(tmpdir, "device2025.txt")
+        with open(dev_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|BRAND_NAME|DEVICE_REPORT_PRODUCT_CODE\nR-REEX-1|Stapler X|GAG\n")
+
+        mst_txt = os.path.join(tmpdir, "mdrfoi.txt")
+        with open(mst_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|EVENT_TYPE\nR-REEX-1|Malfunction\n")
+
+        base_txt = os.path.join(tmpdir, "foitext2025.txt")
+        with open(base_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-REEX-1|10|D|08/01/2025|Stapler jammed during firing. No patient injury reported initially.\n")
+
+        db.ingest_txt(dev_txt, verbose=False)
+        db.ingest_txt(mst_txt, verbose=False)
+        db.ingest_txt(base_txt, verbose=False)
+
+        # Initial extraction
+        run1 = db.orchestrate_pipeline(extractor=extractor, skip_already_extracted=True, verbose=False)
+        assert run1.newly_extracted == 1
+        assert db.count_records(only_unextracted=True) == 0
+
+        # Second run with no new follow-ups: skipped
+        run2 = db.orchestrate_pipeline(extractor=extractor, skip_already_extracted=True, verbose=False)
+        assert run2.newly_extracted == 0
+
+        # Follow-up narrative arrives in foitextChange.txt revealing severe clinical event
+        chg_txt = os.path.join(tmpdir, "foitextChange.txt")
+        with open(chg_txt, "w", encoding="latin-1") as f:
+            f.write("MDR_REPORT_KEY|MDR_TEXT_KEY|TEXT_TYPE_CODE|DATE_REPORT|FOI_TEXT\n")
+            f.write("R-REEX-1|20|N|09/15/2025|Follow-up: acute hemorrhage occurred and surgeon performed laparotomy.\n")
+
+        db.ingest_txt(chg_txt, verbose=False, edition_date="2025-10-01T00:00:00+00:00")
+
+        # Report is now automatically queued as a delta because its narrative fingerprint changed
+        assert db.count_records(only_unextracted=True) == 1
+
+        run3 = db.orchestrate_pipeline(extractor=extractor, skip_already_extracted=True, verbose=False)
+        assert run3.newly_extracted == 1
+
+        loaded = db.load_extractions()
+        assert len(loaded) == 1
+        assert len(loaded[0].clinical_interventions) > 0
+        assert "laparotomy" in loaded[0].cleaned_narrative.lower()
+
+        # Subsequent run skips again now that follow-up extraction is persisted
+        run4 = db.orchestrate_pipeline(extractor=extractor, skip_already_extracted=True, verbose=False)
+        assert run4.newly_extracted == 0
         db.close()
 

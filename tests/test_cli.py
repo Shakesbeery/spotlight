@@ -106,6 +106,20 @@ def test_cli_mdr_stats_and_query(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "Found 0 records matching query (Unextracted Delta Only)" in captured.out
 
+    # Test mdr editions CLI (JSON output)
+    with patch("sys.argv", [
+        "spotlight", "mdr", "editions",
+        "--db", str(db_file),
+        "--download-dir", str(tmp_path / "downloads"),
+        "--json",
+    ]):
+        main()
+    captured = capsys.readouterr()
+    ed_data = json.loads(captured.out)
+    assert "archived_editions" in ed_data
+    assert "ingested_history" in ed_data
+    assert len(ed_data["ingested_history"]) == 2
+
     db.close()
 
 
