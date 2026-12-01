@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spotlight-nlp"
-version = "0.2.0"
-description = "High-throughput SOTA NLP extraction library for FDA MAUDE narratives with IMDRF and MedDRA grounding."
+version = "0.3.0"
+description = "High-throughput clinical NLP extraction library for FDA MAUDE narratives with IMDRF and MedDRA grounding."
 readme = "README.md"
 authors = [
     { name = "Spotlight Contributors", email = "oss@spotlight-nlp.org" }
@@ -55,15 +55,31 @@ analytics = [
     "pandas>=2.0.0",
     "vigipy>=3.0.0",
 ]
+student = [
+    "numpy>=1.24.0",
+    "onnxruntime>=1.17.0",
+    "transformers>=4.36.0",
+]
+ml = [
+    "numpy>=1.24.0",
+    "torch>=2.1.0",
+    "transformers>=4.36.0",
+    "scikit-learn>=1.3.0",
+    "onnxruntime>=1.17.0",
+]
+semantic = [
+    "numpy>=1.24.0",
+    "fastembed>=0.2.0",
+]
 
 [project.scripts]
 spotlight = "spotlight.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/spotlight-nlp/spotlight"
-Repository = "https://github.com/spotlight-nlp/spotlight"
-Issues = "https://github.com/spotlight-nlp/spotlight/issues"
-Documentation = "https://github.com/spotlight-nlp/spotlight#readme"
+Homepage = "https://github.com/Shakesbeery/spotlight"
+Repository = "https://github.com/Shakesbeery/spotlight"
+Issues = "https://github.com/Shakesbeery/spotlight/issues"
+Documentation = "https://github.com/Shakesbeery/spotlight#readme"
 
 [tool.setuptools.packages.find]
 where = ["src"]

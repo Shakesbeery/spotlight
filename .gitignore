@@ -31,7 +31,17 @@ data/*.zip
 data/raw_*
 data/partitions/
 data/mdr_downloads/
+data/distillation/
 *.db
 *.sqlite
 *.sqlite3
 *.log
+
+# Local model weights & scratch artifacts
+models/
+scratch/
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.gguf

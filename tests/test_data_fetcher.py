@@ -7,7 +7,11 @@ from spotlight.data_fetcher import MAUDEDataFetcher
 
 def test_fetch_real_openfda_records():
     fetcher = MAUDEDataFetcher(data_dir="data")
-    records = fetcher.fetch_openfda_records(limit=3)
+    try:
+        records = fetcher.fetch_openfda_records(limit=3)
+    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+        import pytest
+        pytest.skip(f"openFDA API currently unavailable: {e}")
 
     assert len(records) > 0
     record = records[0]

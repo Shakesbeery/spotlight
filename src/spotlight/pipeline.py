@@ -1,11 +1,14 @@
 """
-Orchestrator and end-to-end cascaded pipeline for MAUDE FDA records.
-Coordinates Stage 1 Preprocessing, Tier 1 Fast Triage, Tier 2 Gemma 4 Fallback,
-Ontology Grounding, and final synthesis.
+Orchestrator and end-to-end cascaded pipeline for FDA MAUDE records.
+Coordinates preprocessing, deterministic fast triage or optional ONNX student classification,
+calibrated ambiguity routing, optional Gemma 4 SLM fallback, ontology grounding, and synthesis.
 """
 
+import os
 import time
+import warnings
 from typing import List, Optional, Union, Generator, Any
+
 from spotlight.schemas import (
     MAUDERecordInput,
     MAUDEExtractionOutput,
@@ -16,16 +19,17 @@ from spotlight.schemas import (
 from spotlight.preprocessor import MAUDEPreprocessor
 from spotlight.fast_triage import FastTriageEngine
 from spotlight.llm_fallback import Gemma4FallbackEngine
-
-
 from spotlight.component_linker import ComponentLinker, EntityResolver
+from spotlight.experimental.honest_router import HonestRouter
+from spotlight.ontology import OntologyMatcher
 
 
 class MAUDEExtractionPipeline:
     """
-    Production-grade cascaded extraction pipeline for FDA MAUDE narratives.
-    High-throughput execution with intelligent SLM fallback, component linkage,
-    and coreference reconciliation.
+    Cascaded extraction pipeline for FDA MAUDE narratives.
+    Supports deterministic fast-path extraction as well as optional distilled INT8 ONNX
+    student classification with calibrated ambiguity routing to Gemma 4 SLM,
+    component linkage, and coreference reconciliation.
     """
 
     def __init__(
@@ -33,12 +37,39 @@ class MAUDEExtractionPipeline:
         confidence_threshold: float = 0.80,
         gemma4_endpoint: Optional[str] = None,
         use_mock_slm: bool = True,
+        student_model_path: Optional[str] = None,
+        student_tokenizer_name: str = "microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract",
+        honest_router: Optional[HonestRouter] = None,
     ):
         self.preprocessor = MAUDEPreprocessor()
         self.fast_triage = FastTriageEngine(confidence_threshold=confidence_threshold)
         self.gemma4_fallback = Gemma4FallbackEngine(endpoint_url=gemma4_endpoint)
         self.component_linker = ComponentLinker()
+        self.honest_router = honest_router or HonestRouter()
+        self.ontology_matcher = OntologyMatcher()
         self.use_mock_slm = use_mock_slm
+
+        # Optional quantized INT8 ONNX student classifier (DeBERTa-v3, DistilBERT, or PubMedBERT)
+        self.student_session = None
+        self.student_tokenizer = None
+        if student_model_path and os.path.exists(student_model_path):
+            try:
+                import onnxruntime as ort
+                from transformers import AutoTokenizer
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 4
+                self.student_session = ort.InferenceSession(student_model_path, opts, providers=["CPUExecutionProvider"])
+                try:
+                    self.student_tokenizer = AutoTokenizer.from_pretrained(student_tokenizer_name, local_files_only=True)
+                except Exception:
+                    self.student_tokenizer = AutoTokenizer.from_pretrained(student_tokenizer_name)
+            except Exception as e:
+                warnings.warn(
+                    f"Failed to load student ONNX model from {student_model_path}: {e}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self.student_session = None
 
     def _bucket_findings(
         self, findings: List[ExtractedFinding]
@@ -99,7 +130,11 @@ class MAUDEExtractionPipeline:
 
     def process_record(self, record: MAUDERecordInput) -> MAUDEExtractionOutput:
         """
-        Executes end-to-end processing for a single MAUDE report record.
+        Executes cascaded extraction for a single MAUDE report record:
+        - Preprocessing & boilerplate stripping
+        - Fast triage or optional distilled INT8 ONNX student classification
+        - Calibrated three-zone ambiguity routing to Gemma 4 SLM fallback
+        - Device component linkage and duplicate reconciliation
         """
         start_time = time.perf_counter()
 
@@ -107,20 +142,75 @@ class MAUDEExtractionPipeline:
         cleaned_narrative = self.preprocessor.strip_boilerplate(record.narrative_text)
         segments = self.preprocessor.segment_text(cleaned_narrative, is_cleaned=True)
 
-        # Step 2: Fast Triage Tier 1 (ModernBERT / High-speed baseline)
-        findings, requires_fallback = self.fast_triage.process_segments(segments)
+        findings = []
         execution_path = ExecutionPath.FAST_PATH_MODERNBERT
 
-        # Step 3: Tier 2 Gemma 4 Fallback (if triggered)
-        if requires_fallback:
-            slm_findings = self.gemma4_fallback.extract_with_gemma4(
-                narrative=cleaned_narrative,
-                use_mock=self.use_mock_slm
-            )
-            if slm_findings:
-                # Merge or prioritize SLM findings for ambiguous cases
-                findings = slm_findings
-                execution_path = ExecutionPath.SLM_FALLBACK_GEMMA4
+        # Step 2: Branch between optional ONNX student classifier and deterministic fast triage
+        if self.student_session is not None and len(segments) > 0:
+            valid_texts = [s.text.strip() for s in segments if len(s.text.strip()) >= 10]
+            if valid_texts:
+                import numpy as np
+
+                enc = self.student_tokenizer(
+                    valid_texts, max_length=128, padding="longest", truncation=True, return_tensors="np"
+                )
+                ort_in = {"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]}
+                logits = self.student_session.run(None, ort_in)[0]
+                exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))
+                probs = exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
+                preds = np.argmax(logits, axis=-1)
+
+                cat_names = [
+                    "BENIGN", "OPERATIONAL_PROBLEM", "ADVERSE_EVENT",
+                    "CLINICAL_INTERVENTIONS", "MANUFACTURING_ISSUE"
+                ]
+                student_findings = []
+                for seg_text, p_id, p_dist in zip(valid_texts, preds, probs):
+                    cat_name = cat_names[p_id]
+                    if cat_name != "BENIGN":
+                        cat_enum = getattr(CategoryType, cat_name, CategoryType.OTHER)
+                        terms = self.ontology_matcher.match_span(seg_text, category=cat_enum, threshold=0.35)
+                        student_findings.append(ExtractedFinding(
+                            category=cat_enum,
+                            verbatim_span=seg_text,
+                            confidence=round(float(p_dist[p_id]), 4),
+                            normalized_terms=terms,
+                        ))
+
+                # Step 3: Three-Zone Calibrated Ambiguity Routing
+                decision = self.honest_router.evaluate_student(
+                    narrative=cleaned_narrative,
+                    student_findings=student_findings,
+                    segment_probs=[p for p in probs],
+                    event_type=record.event_type,
+                )
+
+                if decision.route_to_slm:
+                    slm_findings = self.gemma4_fallback.extract_with_gemma4(
+                        narrative=cleaned_narrative,
+                        use_mock=self.use_mock_slm,
+                    )
+                    findings = slm_findings if slm_findings else student_findings
+                    execution_path = ExecutionPath.SLM_FALLBACK_GEMMA4
+                else:
+                    findings = student_findings
+                    execution_path = ExecutionPath.STUDENT_PUBMEDBERT_INT8
+            else:
+                findings, requires_fallback = self.fast_triage.process_segments(segments)
+                execution_path = ExecutionPath.FAST_PATH_MODERNBERT
+        else:
+            # Baseline Fast Triage Path
+            findings, requires_fallback = self.fast_triage.process_segments(segments)
+            execution_path = ExecutionPath.FAST_PATH_MODERNBERT
+
+            if requires_fallback:
+                slm_findings = self.gemma4_fallback.extract_with_gemma4(
+                    narrative=cleaned_narrative,
+                    use_mock=self.use_mock_slm
+                )
+                if slm_findings:
+                    findings = slm_findings
+                    execution_path = ExecutionPath.SLM_FALLBACK_GEMMA4
 
         # Step 4: Link Named Device Components to Failures
         findings = self.component_linker.link_components_to_findings(cleaned_narrative, findings)
@@ -196,4 +286,3 @@ class MAUDEExtractionPipeline:
 
 # Ergonomic public alias for library users
 SpotlightExtractor = MAUDEExtractionPipeline
-

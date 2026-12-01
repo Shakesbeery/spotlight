@@ -6,7 +6,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Tests](https://img.shields.io/badge/tests-76%20passed-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen.svg)]()
 [![Throughput](https://img.shields.io/badge/throughput-%7E150%20rec%2Fsec%2Fcore-orange.svg)]()
 [![IMDRF Release](https://img.shields.io/badge/IMDRF-2026%20Harmonized-purple.svg)](https://www.imdrf.org/)
 
@@ -37,7 +37,7 @@ The United States FDA **MAUDE** (Manufacturer and User Facility Device Experienc
 - **Orchestrated Delta Pipeline**:
   - Memory-constant streaming chunk processing with automated SQL anti-joins (`skip_already_extracted`) to query, extract, and save only delta records with zero redundant compute.
 - **Granular Regulatory Grounding (IMDRF 2026 & MedDRA)**:
-  - Eliminates ontology collapse by providing Level 3/4 code distinctions (e.g. separating complete fractures `A040101` from surface cracks `A0404`, balloon bursts `A0414`, misfires `A050502`, and cutting failures `A050702`).
+  - Expanded IMDRF Annex A, C, E (100+ health effect terms), and F (30+ clinical intervention terms) registry with exact indexing, fuzzy lexical scoring, and a pure-Python character n-gram TF-IDF cosine semantic fallback (`DenseConceptMatcher`) for paraphrased clinical mentions.
 - **Anatomical Component Linkage (IMDRF Annex G)**:
   - Syntactically binds physical device components (e.g. `sheath hub`, `polyaxial tulip collar`, `hemostasis valve junction`) directly to their specific failure predicate.
 - **Entity Resolution & Deduplication**:
@@ -46,8 +46,8 @@ The United States FDA **MAUDE** (Manufacturer and User Facility Device Experienc
   - Out-of-the-box support for querying the official openFDA API and syncing historical FDA MDR flat files with automatic download caching and delta checks.
 - **Native Vigipy Integration**:
   - Disproportionality surveillance bridge compiling extractions directly into `vigipy.DataContainer` objects for PRR, ROR, GPS, BCPNN, and multivariable LASSO regressions.
-- **Zero Heavyweight Runtime Dependencies**:
-  - Core library runs entirely on pure Python and Pydantic v2—no neural model weights, PyTorch, or GPU required. Optional experimental LLM modules are strictly decoupled.
+- **Zero Heavyweight Core Dependencies**:
+  - Core library runs entirely on pure Python and Pydantic v2—no neural model weights, PyTorch, scikit-learn, or GPU required. Optional ONNX student inference, calibrated ambiguity routing (`HonestRouter`), and distillation/ML utilities are strictly decoupled via lazy imports and optional extras.
 
 ---
 
@@ -55,7 +55,7 @@ The United States FDA **MAUDE** (Manufacturer and User Facility Device Experienc
 
 ### From Source or Git Repository
 ```bash
-git clone https://github.com/spotlight-nlp/spotlight.git
+git clone https://github.com/Shakesbeery/spotlight.git
 cd spotlight
 pip install .
 ```
@@ -65,14 +65,13 @@ pip install .
 pip install -e ".[dev]"
 ```
 
-### With Optional LLM Fallback Dependencies
+### Optional Extras (Student ONNX Inference, ML Training, Semantic Embeddings, LLM Fallback, Vigipy)
 ```bash
-pip install -e ".[llm]"
-```
-
-### With Vigipy Disproportionality Surveillance Integration
-```bash
-pip install -e ".[vigipy]"
+pip install -e ".[student]"   # Quantized INT8 ONNX student inference (onnxruntime, transformers, numpy)
+pip install -e ".[ml]"        # Full distillation, training, and evaluation stack (torch, scikit-learn, ...)
+pip install -e ".[semantic]"  # FastEmbed dense vector ontology matching
+pip install -e ".[llm]"       # External OpenAI/Ollama SLM fallback client
+pip install -e ".[vigipy]"    # Vigipy disproportionality surveillance integration
 ```
 
 ---
@@ -550,21 +549,61 @@ pytest tests/ -v
 - **Fast-Path Latency**: **5.8 ms – 19.4 ms** per narrative.
 - **Throughput**: **100 – 150 records / second / core**.
 - **Memory Overhead**: < 150 MB peak resident set size.
-- **Test Suite**: **76 passing tests** covering preprocessing, token triage, component linkage, acronym reconciliation, ontology disambiguation, openFDA fetching, MDR database delta ingestion, durable extraction store, metadata lookups, project workspace isolation, device registry waterfall resolution, affirmative key matching, Vigipy bridge, and CLI commands.
+- **Test Suite**: **101 passing tests** (plus 1 optional local-ONNX integration test) covering preprocessing, token triage, component linkage, acronym reconciliation, expanded IMDRF ontology and subword semantic grounding, calibrated narrative pooling, `HonestRouter` safety gates, mocked student ONNX routing, hierarchical attention architecture, openFDA fetching, MDR database delta ingestion, durable extraction store, metadata lookups, project workspace isolation, device registry waterfall resolution, Vigipy bridge, and CLI commands.
 
 ---
 
-## Experimental & Research Modules (Optional SLM & Distillation)
+## Experimental & Research Modules (Distilled Student Models, Routing & Teacher Distillation)
 
 > [!NOTE]
-> The core Spotlight extraction pipeline is 100% deterministic and runs locally on CPU with zero neural model weights or cloud API calls. The modules below are optional experimental interfaces intended for advanced research and custom model exploration.
+> The core Spotlight extraction pipeline is 100% deterministic and runs locally on CPU with zero neural model weights or cloud API calls. The modules below are optional extensions loaded lazily under `spotlight.experimental` and `scripts/distillation/`.
 
-### Edge SLM Fallback Interface (`spotlight.llm_fallback.Gemma4FallbackEngine`)
-- An optional fallback class designed to interface with an external OpenAI-compatible inference server (e.g. vLLM, Ollama, or llama.cpp) hosting open-weight models (such as Gemma 4 2B, 4B, 12B, or 26B).
-- If no endpoint URL is specified, this engine uses a deterministic testing mock and will never attempt network requests or weight downloads.
+### 1. Optional Distilled INT8 ONNX Student Inference & Calibrated Routing
+`MAUDEExtractionPipeline` optionally accepts a locally exported quantized INT8 ONNX sequence classifier (`DeBERTa-v3 Small`, `DistilBERT`, or `PubMedBERT`) paired with `HonestRouter` three-zone ambiguity routing:
 
-### Frontier Teacher Distillation Template (`spotlight.llm_fallback.Gemini38FlashDistillationClient`)
-- A prompt-formatting scaffold designed for structuring chain-of-thought extraction prompts for frontier LLM APIs (e.g. Google AI Studio) when generating synthetic training datasets. This is currently a prompt-template interface and does not include training loops or fine-tuning pipelines.
+```python
+from spotlight import MAUDEExtractionPipeline
+
+pipeline = MAUDEExtractionPipeline(
+    student_model_path="path/to/deberta_int8.onnx",
+    student_tokenizer_name="microsoft/deberta-v3-small",
+    gemma4_endpoint="http://127.0.0.1:11434/api/chat",
+    use_mock_slm=False,
+)
+output = pipeline.process_narrative("During PCI, the catheter fractured causing acute arterial hemorrhage.")
+```
+
+- **Three-Zone Routing (`spotlight.experimental.honest_router.HonestRouter`)**: High-confidence predictions and clear benign narratives resolve autonomously on CPU (~11–13 ms), while borderline adverse-event probabilities (`0.35 <= P(AE) < 0.85`), tight class margins, or ungrounded clinical risk sentinels escalate to the SLM fallback.
+- **Calibrated Narrative Pooling (`spotlight.experimental.production_evaluator.CalibratedNarrativePooler`)**: Aggregates clause probability distributions into report-level alerts via single-clause high-confidence rules, margin discrimination, multi-clause consensus, and explicit negation boilerplate guards.
+
+### 2. Distilled Student Benchmark Summary (34K Gold Ground Truth, 6,747 Held-Out Narratives)
+Evaluated on 4 CPU threads (dynamic INT8 ONNX) trained for 10 epochs with class-balanced focal loss against local Gemma 4 12B ground truth:
+
+| Metric | DeBERTa-v3 Small (INT8) | DistilBERT (INT8) |
+| :--- | :---: | :---: |
+| **Raw Narrative AE Recall** | **89.70%** (1,446 / 1,612) | 85.98% (1,386 / 1,612) |
+| **Narrative Problem Recall** | **91.11%** (3,145 / 3,452) | 89.48% (3,089 / 3,452) |
+| **Calibrated Pooling AE Recall** | **81.20%** | 74.57% |
+| **Calibrated Pooling AE Precision** | 77.18% | **80.29%** |
+| **Calibrated False Escalation Rate** | 7.54% | **5.74%** |
+| **IMDRF Annex Concordance** | 83.14% | **85.00%** |
+| **CPU P50 / P95 Latency (4 Threads)** | 12.70 ms / 14.03 ms | **11.34 ms / 12.35 ms** |
+| **INT8 ONNX Footprint** | 258.87 MB | **185.75 MB** |
+
+### 3. Additional Experimental Modules & Scripts
+- **Hierarchical Cross-Clause Attention (`spotlight.experimental.hierarchical_transformer`)**: Two-tier clause encoder + document-level `TransformerEncoder` with learned attention pooling for whole-narrative negation scope modeling.
+- **GLiNER2 Multi-Task Extraction (`spotlight.experimental.gliner2_solution`)**: Optional zero-shot and LoRA fine-tuned span extraction + classification wrapper.
+- **Dense Embedding Matcher (`spotlight.experimental.semantic_matcher`)**: Optional FastEmbed vector index over IMDRF Annexes A, C, E, and F.
+- **Distillation & Audit Scripts (`scripts/distillation/`)**:
+  - `expand_and_retrain_34k.py`: End-to-end openFDA stratified harvesting, Gemma 4 12B distillation via Ollama, 10-epoch student retraining, INT8 ONNX export, and held-out benchmarking.
+  - `distill_ground_truth_12b.py` & `mine_hard_negatives.py`: Standalone ground-truth distillation and hard-negative disclaimer mining.
+  - `run_production_evaluation.py`: Standalone ONNX report-level vigilance scorecard evaluator.
+  - `train_gliner2_benchmark.py`: GLiNER2 zero-shot and LoRA fine-tuning benchmark.
+  - `audit_medgemma_vs_gemma4.py`: Head-to-head teacher audit comparing Gemma 4 and MedGemma models across complex adverse events, pure mechanical failures, and negated disclaimers.
+
+### 4. Edge SLM Fallback Interface (`spotlight.llm_fallback.Gemma4FallbackEngine`)
+- Interfaces with an external OpenAI-compatible or Ollama inference endpoint hosting open-weight models (such as Gemma 4 or MedGemma).
+- If no endpoint URL is specified, this engine uses a deterministic testing mock and never makes network requests or downloads weights.
 
 ---
 
